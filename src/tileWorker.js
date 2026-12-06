@@ -5,7 +5,8 @@ import { PbfReader } from 'pbf';
 import { Color } from 'three';
 import { makeProjection, signedArea } from './geo.js';
 import { tileToLonLat, tileBounds } from './tilemath.js';
-import { Mesher, addWalls, addRibbon, fillPolygon, COLORS, WALL_PALETTE, hash01 } from './meshing.js';
+import { Mesher, addWalls, addRibbon, fillPolygon, COLORS, hash01 } from './meshing.js';
+import { PALETTES, POI_KIND, INDUSTRIAL_LANDUSE, COMMERCIAL_LANDUSE, classify, orientedBox, addHipRoof, pick } from './buildingStyle.js';
 import { placeSigns } from './signPlacement.js';
 import { fetchHeightmap, makeHeightSampler, buildTerrainMesh } from './terrain.js';
 
@@ -17,9 +18,8 @@ const ROAD_WIDTH = {
 const PATH_WIDTH = { pedestrian: 5, footway: 2, cycleway: 2, steps: 2, path: 1.6, bridleway: 2 };
 const NO_SPAWN = new Set(['service', 'track', 'raceway']);
 const LABEL_SPACING = 150;
-// POI classes that mark a landmark building: drawn with plain stone walls instead of apartment windows.
-const LANDMARK_POI = new Set(['attraction', 'place_of_worship', 'monument', 'castle', 'museum', 'town_hall']);
-const STONE = new Color('#e9e2cf');
+const SHOP_FLOOR_H = 4.2; // ground-floor shop band height
+const POI_CELL = 25;
 
 // Height above the terrain for draped layers (meters), stacked so they don't z-fight.
 const LIFT = { water: 0.08, park: 0.1, wood: 0.1, plaza: 0.14, foot: 0.18, road: 0.22 };
@@ -43,7 +43,10 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const terrain = heightmap ? buildTerrainMesh(heightmap, bounds) : null;
   const tile = buffer ? new VectorTile(new PbfReader(new Uint8Array(buffer))) : null; // null: empty tile
 
-  const walls = new Mesher();
+  const walls = new Mesher(); // apartments, houses, landmarks
+  const shopWalls = new Mesher();
+  const glassWalls = new Mesher();
+  const industrialWalls = new Mesher();
   const roofs = new Mesher();
   const roads = new Mesher();
   const areas = new Mesher();
@@ -102,42 +105,108 @@ async function buildTile({ z, x, y, buffer, origin }) {
   });
 
   // --- Buildings -------------------------------------------------------------------------
-  const landmarks = [];
+  // POIs bucketed on a grid, so each building can find the ones inside its footprint.
+  const poiGrid = new Map();
   each('poi', (f, E, toLocal) => {
-    const cls = f.properties.class;
-    if (f.type === 1 && LANDMARK_POI.has(cls) && f.properties.subclass !== 'viewpoint') {
-      for (const pt of f.loadGeometry().flat()) landmarks.push(toLocal(pt));
+    if (f.type !== 1) return;
+    const { class: cls, subclass } = f.properties;
+    const kind = Object.keys(POI_KIND).find((k) => POI_KIND[k].has(cls));
+    if (!kind || subclass === 'viewpoint') return;
+    for (const pt of f.loadGeometry().flat()) {
+      const p = toLocal(pt);
+      const key = `${Math.floor(p[0] / POI_CELL)},${Math.floor(p[1] / POI_CELL)}`;
+      if (!poiGrid.has(key)) poiGrid.set(key, []);
+      poiGrid.get(key).push({ p, kind });
     }
   });
-  const isLandmark = (outer) => {
+  const poisIn = (outer) => {
+    const kinds = new Set();
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (const [e, n] of outer) {
       x0 = Math.min(x0, e); x1 = Math.max(x1, e); y0 = Math.min(y0, n); y1 = Math.max(y1, n);
     }
-    return landmarks.some((p) => p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 && pointInRing(p, outer));
+    for (let cx = Math.floor(x0 / POI_CELL); cx <= Math.floor(x1 / POI_CELL); cx++) {
+      for (let cy = Math.floor(y0 / POI_CELL); cy <= Math.floor(y1 / POI_CELL); cy++) {
+        for (const { p, kind } of poiGrid.get(`${cx},${cy}`) ?? []) {
+          if (!kinds.has(kind) && p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 && pointInRing(p, outer)) kinds.add(kind);
+        }
+      }
+    }
+    return kinds;
   };
+
+  // Industrial / commercial land-use zones, tested against building centroids.
+  const zones = [];
+  each('landuse', (f, E, toLocal) => {
+    const cls = f.properties.class;
+    const kind = INDUSTRIAL_LANDUSE.has(cls) ? 'industrial' : COMMERCIAL_LANDUSE.has(cls) ? 'commercial' : null;
+    if (kind) for (const poly of polygons(f, E, toLocal)) zones.push({ outer: poly.outer, kind });
+  });
+  const zoneAt = (pt) => zones.find((z) => pointInRing(pt, z.outer))?.kind ?? null;
+
+  // Outlines of multi-part buildings (hidden; drawn via their parts) that are landmarks:
+  // their parts inherit the landmark look even when the POI isn't inside that specific part.
+  const landmarkOutlines = [];
+  each('building', (f, E, toLocal) => {
+    if (!f.properties.hide_3d) return;
+    for (const poly of polygons(f, E, toLocal)) if (poisIn(poly.outer).has('landmark')) landmarkOutlines.push(poly.outer);
+  });
 
   each('building', (f, E, toLocal) => {
     const p = f.properties;
     if (p.hide_3d) return; // outline of a building drawn via its parts
     const min = Math.max(0, p.render_min_height ?? 0);
-    const tagged = typeof p.colour === 'string' && p.colour.startsWith('#') ? new Color(p.colour) : null;
+    const tagged = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(p.colour ?? '') ? new Color(p.colour) : null;
     for (const poly of polygons(f, E, toLocal)) {
       const seed = Math.round(poly.outer[0][0] * 7 + poly.outer[0][1] * 13);
+      const area = Math.abs(signedArea(poly.outer)) - poly.holes.reduce((s, r) => s + Math.abs(signedArea(r)), 0);
       let h = p.render_height ?? 5;
-      // OpenMapTiles uses exactly 5 m when OSM has no height/levels: vary it so streets look like cities.
-      if (h === 5 && min === 0) h = 7 + hash01(seed) * 9;
+      // OpenMapTiles uses exactly 5 m when OSM has no height/levels: guess from the footprint size.
+      if (h === 5 && min === 0) h = guessHeight(area, seed);
       if (h <= min + 0.5) h = min + 0.5;
-      const landmark = landmarks.length > 0 && isLandmark(poly.outer);
-      const wall = tagged ?? (landmark ? STONE : WALL_PALETTE[Math.floor(hash01(seed + 1) * WALL_PALETTE.length)]);
-      const roof = wall.clone().multiplyScalar(0.72);
-      const rings = [poly.outer, ...poly.holes];
+      let cx = 0, cy = 0;
+      for (const [e, n] of poly.outer) { cx += e; cy += n; }
+      const centroid = [cx / poly.outer.length, cy / poly.outer.length];
+      const box = !poly.holes.length && poly.outer.length <= 10 && area <= 320 ? orientedBox(poly.outer) : null;
+      const rect = box && area / (4 * box.hu * box.hv) > 0.85 ? box : null;
+      const pois = poisIn(poly.outer);
+      if (area < 20 || landmarkOutlines.some((o) => pointInRing(centroid, o))) pois.add('landmark'); // columns, kiosks, landmark parts
+      const style = classify({ h, min, area, pois, landuse: zoneAt(centroid), rect, seed });
+
       // Sit on the lowest ground point under the footprint; uphill walls just go into the slope.
       let base = Infinity;
       for (const [e, n] of poly.outer) base = Math.min(base, heightAt(e, n));
-      addWalls(walls, rings, min, h, wall, landmark, base);
-      fillPolygon(roofs, poly, base + h, roof);
-      if (min > 0.5) fillPolygon(roofs, poly, base + min, roof); // underside (roof material is double-sided)
+      const bottom = base + min;
+      const top = base + h;
+      const rings = [poly.outer, ...poly.holes];
+      // Whole floors: snap the window grid so the top floor isn't cut in half.
+      const floors = (from, to, target) => (to - from) / Math.max(1, Math.round((to - from) / target));
+
+      let roof = pick(PALETTES.flatRoof, seed + 3);
+      if (style === 'landmark') {
+        const wall = tagged ?? PALETTES.stone[0];
+        roof = wall.clone().multiplyScalar(0.8);
+        addWalls(walls, rings, bottom, top, wall, { plain: true });
+      } else if (style === 'glass') {
+        addWalls(glassWalls, rings, bottom, top, tagged ?? pick(PALETTES.glass, seed + 1), { uSpacing: 3, floorH: floors(bottom, top, 3.8) });
+      } else if (style === 'industrial') {
+        addWalls(industrialWalls, rings, bottom, top, tagged ?? pick(PALETTES.industrial, seed + 1), { uSpacing: 8, floorH: top - bottom });
+      } else if (style === 'shop') {
+        const wall = tagged ?? pick(PALETTES.plaster, seed + 1);
+        const split = bottom + SHOP_FLOOR_H;
+        addWalls(shopWalls, rings, bottom, split, wall, { uSpacing: 6, floorH: SHOP_FLOOR_H });
+        addWalls(walls, rings, split, top, wall, { floorH: floors(split, top, 3.3), vOrigin: split });
+      } else {
+        addWalls(walls, rings, bottom, top, tagged ?? pick(PALETTES.plaster, seed + 1), { floorH: floors(bottom, top, 3.1) });
+      }
+
+      if (style === 'house') {
+        addHipRoof(roofs, rect, top, pick(PALETTES.pitchedRoof, seed + 4));
+      } else {
+        fillPolygon(roofs, poly, top, roof);
+      }
+      if (min > 0.5) fillPolygon(roofs, poly, bottom, roof); // underside (roof material is double-sided)
+
       map.buildings.push(poly.outer);
       if (min < 2) {
         for (const ring of rings) {
@@ -178,7 +247,15 @@ async function buildTile({ z, x, y, buffer, origin }) {
   return finish();
 
   function finish() {
-    const meshes = { walls: walls.finish(), roofs: roofs.finish(), roads: roads.finish(), areas: areas.finish() };
+    const meshes = {
+      walls: walls.finish(),
+      shopWalls: shopWalls.finish(),
+      glassWalls: glassWalls.finish(),
+      industrialWalls: industrialWalls.finish(),
+      roofs: roofs.finish(),
+      roads: roads.finish(),
+      areas: areas.finish(),
+    };
     const collisionArr = new Float32Array(collision);
     const nameSegArr = new Float32Array(nameSegs);
     const nameIdxArr = new Uint32Array(nameIdx);
@@ -241,6 +318,12 @@ function lines(f, E, toLocal) {
     for (const piece of clipLine(raw, E)) if (piece.length >= 2) out.push(piece.map(toLocal));
   }
   return out;
+}
+
+/** Height for buildings without height data: small footprints are houses, big ones are blocks. */
+function guessHeight(area, seed) {
+  const [lo, hi] = area < 150 ? [3.5, 7] : area < 400 ? [6, 10] : area < 1500 ? [9, 16] : [10, 20];
+  return lo + hash01(seed) * (hi - lo);
 }
 
 function pointInRing([x, y], ring) {

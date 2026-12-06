@@ -4,6 +4,7 @@ import { SegmentGrid } from './grid.js';
 import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
 import { buildSignMeshes } from './signs.js';
 import { makeHeightSampler } from './terrain.js';
+import { makeFacadeMaterials } from './facades.js';
 
 // Streams OpenFreeMap vector tiles (OpenMapTiles schema, z14 ≈ 1.5–2.4 km per tile) around the car.
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
@@ -144,7 +145,11 @@ export class World {
       mesh.receiveShadow = true;
       group.add(mesh);
     }
-    for (const [name, cast] of [['areas', false], ['roads', false], ['walls', true], ['roofs', true]]) {
+    const layers = [
+      ['areas', false], ['roads', false], ['roofs', true],
+      ['walls', true], ['shopWalls', true], ['glassWalls', true], ['industrialWalls', true],
+    ];
+    for (const [name, cast] of layers) {
       const m = r.meshes[name];
       if (!m.pos.length) continue;
       const geo = new THREE.BufferGeometry();
@@ -252,23 +257,6 @@ function rectDistance({ minE, maxE, minN, maxN }, e, n) {
   return Math.hypot(dx, dy);
 }
 
-function windowTexture() {
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = 64;
-  const g = cv.getContext('2d');
-  g.fillStyle = '#ffffff';
-  g.fillRect(0, 0, 64, 64);
-  g.fillStyle = '#3a4656';
-  g.fillRect(20, 16, 24, 32);
-  g.fillStyle = '#d8d2c8';
-  g.fillRect(17, 48, 30, 3);
-  const t = new THREE.CanvasTexture(cv);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8;
-  return t;
-}
-
 function makeMaterials() {
   const flat = (factor) =>
     new THREE.MeshStandardMaterial({
@@ -282,7 +270,7 @@ function makeMaterials() {
     terrain: new THREE.MeshStandardMaterial({ color: '#9a9a8a', roughness: 1, side: THREE.DoubleSide }),
     areas: flat(-1),
     roads: flat(-2),
-    walls: new THREE.MeshStandardMaterial({ vertexColors: true, map: windowTexture(), roughness: 0.85 }),
+    ...makeFacadeMaterials(),
     roofs: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide }),
   };
 }

@@ -3,10 +3,8 @@
 import { Color, ShapeUtils, Vector2 } from 'three';
 
 export const FLOOR_H = 3.2;
-const WINDOW_SPACING = 4;
 
 const c = (hex) => new Color(hex);
-export const WALL_PALETTE = ['#e8d9c0', '#d9b99b', '#c98f6b', '#e3c89a', '#cfc6b8', '#b8a48c', '#e6e0d4', '#d4a373'].map(c);
 export const COLORS = {
   road: c('#4a4c50'),
   foot: c('#bdb3a3'),
@@ -108,11 +106,15 @@ function emitTriangle(m, a, b, c, yAt, color, maxEdge, depth) {
   for (const p of [a, b, c]) m.vert(p[0], yAt(p[0], p[1]), p[1], p[0] / 8, p[1] / 8, color);
 }
 
-/** Vertical walls for every ring edge, outward facing (outer CCW, holes CW). */
-export function addWalls(m, rings, min, h, color, plain = false, base = 0) {
-  const v0 = plain ? 0.02 : min / FLOOR_H;
-  const v1 = plain ? 0.02 : h / FLOOR_H;
-  const spacing = plain ? Infinity : WINDOW_SPACING; // plain walls sample the window-free corner of the texture
+/**
+ * Vertical walls for every ring edge, outward facing (outer CCW, holes CW), from y = bottom to top.
+ * Texture mapping: u = distance along the wall / uSpacing, v = (y - vOrigin) / floorH,
+ * so one texture tile = one window bay of one floor. `plain` samples a window-free texel.
+ */
+export function addWalls(m, rings, bottom, top, color, { uSpacing = 4, floorH = FLOOR_H, vOrigin = bottom, plain = false } = {}) {
+  const v0 = plain ? 0.02 : (bottom - vOrigin) / floorH;
+  const v1 = plain ? 0.02 : (top - vOrigin) / floorH;
+  const spacing = plain ? Infinity : uSpacing;
   for (const ring of rings) {
     let u = 0;
     for (let i = 0; i < ring.length; i++) {
@@ -121,12 +123,12 @@ export function addWalls(m, rings, min, h, color, plain = false, base = 0) {
       const ua = u / spacing;
       u += Math.hypot(b[0] - a[0], b[1] - a[1]);
       const ub = u / spacing;
-      m.vert(a[0], base + min, a[1], ua, v0, color);
-      m.vert(b[0], base + min, b[1], ub, v0, color);
-      m.vert(b[0], base + h, b[1], ub, v1, color);
-      m.vert(a[0], base + min, a[1], ua, v0, color);
-      m.vert(b[0], base + h, b[1], ub, v1, color);
-      m.vert(a[0], base + h, a[1], ua, v1, color);
+      m.vert(a[0], bottom, a[1], ua, v0, color);
+      m.vert(b[0], bottom, b[1], ub, v0, color);
+      m.vert(b[0], top, b[1], ub, v1, color);
+      m.vert(a[0], bottom, a[1], ua, v0, color);
+      m.vert(b[0], top, b[1], ub, v1, color);
+      m.vert(a[0], top, a[1], ua, v1, color);
     }
   }
 }

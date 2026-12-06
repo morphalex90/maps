@@ -27,6 +27,9 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 - `src/world.js` – tile streaming, chunk meshes, collision + street-name lookup across tiles
 - `src/tileWorker.js` – decodes a tile, clips to tile edges, builds meshes, signs, labels, minimap image
 - `src/terrain.js` – heightmap decoding, height sampling, terrain mesh
+- `src/buildingStyle.js` – infers building style (glass tower, shop, industrial, house, landmark) from height,
+  footprint, POIs and land use; hipped roofs
+- `src/facades.js` – procedural façade textures
 - `src/meshing.js` – building extrusion, road ribbons, polygon fill (pure, worker-safe)
 - `src/signPlacement.js` / `src/signs.js` – street-name signposts at intersections
 - `src/minimap.js`, `src/labels.js`, `src/search.js` (Photon geocoder), `src/car.js`, `src/main.js`
