@@ -1,9 +1,13 @@
 import * as THREE from 'three';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 
-// Low-poly body in the style of a 1994–99 Mitsubishi 3000GT VR-4: long low wedge, glass
-// greenhouse with a big rear hatch, fixed projector headlights, full-width tail lights, rear
-// wing, side ducts and hood vents. Car frame: x right, y up, z forward; z = 0 is the centre of
-// mass (front axle at +frontAxle, rear axle at -rearAxle).
+// Low-poly car bodies: a side profile extruded across the width (with wheel arches), a glass
+// greenhouse, and boxes for lights, intakes, wings and trim. Car frame: x right, y up, z forward;
+// z = 0 is the centre of mass (front axle at +frontAxle, rear axle at -rearAxle).
+// Each builder returns { group, brakeLightMat, pipes } (pipes = tailpipe exits, car frame).
+
+// 1994–99 Mitsubishi 3000GT VR-4: long low wedge, big rear hatch, fixed projector headlights,
+// full-width tail lights, rear wing, side ducts, hood vents.
 
 const WIDTH = 1.84;
 const PAINT = '#b3121b'; // deep red
@@ -165,4 +169,485 @@ function box(w, h, d, material, x, y, z) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
   m.position.set(x, y, z);
   return m;
+}
+
+// --- Shared helpers ---------------------------------------------------------------------------
+
+function materials(paintColor) {
+  return {
+    paint: new THREE.MeshPhysicalMaterial({ color: paintColor, roughness: 0.32, metalness: 0.35, clearcoat: 1, clearcoatRoughness: 0.08 }),
+    glass: new THREE.MeshPhysicalMaterial({ color: '#141b24', roughness: 0.05, metalness: 0.2, clearcoat: 1 }),
+    black: new THREE.MeshStandardMaterial({ color: '#141414', roughness: 0.6 }),
+    trim: new THREE.MeshStandardMaterial({ color: '#2a2b2e', roughness: 0.5, metalness: 0.3 }),
+    lamp: new THREE.MeshStandardMaterial({ color: '#f4f6ff', emissive: '#8a8f99', roughness: 0.1, metalness: 0.4 }),
+    amber: new THREE.MeshStandardMaterial({ color: '#ff9e2c', emissive: '#4a2a00' }),
+    brake: new THREE.MeshStandardMaterial({ color: '#c0161a', emissive: '#000000', roughness: 0.15 }),
+    chrome: new THREE.MeshStandardMaterial({ color: '#c3c6cc', roughness: 0.2, metalness: 0.95 }),
+    white: new THREE.MeshStandardMaterial({ color: '#e9e9e2' }),
+  };
+}
+
+/** Points over a wheel arch (z, y), clipped to the sill. */
+function archPoints(c, archR, archY, sill) {
+  const pts = [];
+  for (let i = 0; i <= 10; i++) {
+    const t = Math.PI - (Math.PI * i) / 10;
+    pts.push([c + Math.cos(t) * archR, Math.max(sill, archY + Math.sin(t) * archR)]);
+  }
+  return pts;
+}
+
+/** Profile bottom from the rear bumper to the front bumper, cut out over both axles. */
+function underside(rearZ, frontZ, F, Rr, archR, archY, sill) {
+  return [
+    [rearZ, sill],
+    ...archPoints(-Rr, archR, archY, sill),
+    ...archPoints(F, archR, archY, sill),
+    [frontZ, sill],
+  ];
+}
+
+/** Side profile extruded as a thin slab centred at x (for pillars and panels on one side). */
+function slab(points, thickness, x, material) {
+  const m = extrude(points, thickness, Math.min(0.01, thickness / 4), material);
+  m.position.x = x;
+  return m;
+}
+
+function tailpipe(group, M, x, y, z, r = 0.05) {
+  const tip = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.3, 14, 1, true).rotateX(Math.PI / 2), M.chrome);
+  tip.position.set(x, y, z + 0.13);
+  const hole = new THREE.Mesh(new THREE.CircleGeometry(r * 0.9, 14).rotateY(Math.PI), M.black);
+  hole.position.set(x, y, z + 0.03);
+  group.add(tip, hole);
+  return new THREE.Vector3(x, y, z);
+}
+
+function sides(group, M, { width, F, Rr, archR, mirrorZ, mirrorY, handleZ, handleY, skirtY = 0.22 }) {
+  for (const s of [-1, 1]) {
+    const x = s * (width / 2 + 0.012);
+    group.add(box(0.02, 0.08, F + Rr - 2 * archR - 0.1, M.trim, x, skirtY, (F - Rr) / 2)); // skirt
+    group.add(box(0.02, 0.025, 0.16, M.trim, x, handleY, handleZ)); // door handle
+    group.add(box(0.16, 0.1, 0.2, M.paint, s * (width / 2 + 0.07), mirrorY, mirrorZ));
+    group.add(box(0.1, 0.03, 0.06, M.paint, s * (width / 2), mirrorY - 0.04, mirrorZ + 0.03));
+  }
+}
+
+function wells(group, M, width, F, Rr, archR, archY) {
+  for (const z of [F, -Rr]) group.add(box(width - 0.08, 0.48, archR * 2 - 0.06, M.black, 0, archY + 0.12, z));
+}
+
+function finishGroup(group) {
+  group.traverse((o) => {
+    if (o.isMesh) o.castShadow = true;
+  });
+  return group;
+}
+
+// --- Volkswagen Golf Mk4 GTI (3-door) ------------------------------------------------------
+// Proportions taken from a side photo scaled to the real 2,511 mm wheelbase: tall arched roof, short
+// sloping hood, rounded nose, steeply raked tailgate, thick C-pillar with a curved quarter window,
+// tumblehome greenhouse. Twin-lens headlights, slatted grille, body-coloured bumpers with the rear
+// plate in the bumper, black rub strips, roof antenna. Reflex silver.
+
+const clamp01 = (t) => Math.max(0, Math.min(1, t));
+
+/** Smooth curve through (z, y) control points, sampled into n segments. */
+function spline(points, n) {
+  const c = new THREE.CatmullRomCurve3(points.map(([z, y]) => new THREE.Vector3(z, y, 0)), false, 'centripetal');
+  return c.getPoints(n).map((p) => [p.x, p.y]);
+}
+
+/** Extruded side profile whose half width is reshaped by halfWidth(y, z) (plan-view rounding,
+ *  tumblehome), with smooth normals. */
+function sculpt(points, width, bevel, material, halfWidth, subdivide = 0) {
+  const mesh = extrude(points, width, bevel, material);
+  let g = mesh.geometry;
+  if (subdivide) {
+    // The side caps are a few long triangles spanning the whole flank: split them (midpoints, so
+    // neighbours stay crack-free) to give the shaping below vertices to work with inside the panel.
+    const src = g.attributes.position.array;
+    const out = [];
+    const tri = (a, b, c, n) => {
+      if (n === 0) return out.push(...a, ...b, ...c);
+      const m = (p, q) => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2];
+      const ab = m(a, b);
+      const bc = m(b, c);
+      const ca = m(c, a);
+      tri(a, ab, ca, n - 1);
+      tri(ab, b, bc, n - 1);
+      tri(ca, bc, c, n - 1);
+      tri(ab, bc, ca, n - 1);
+    };
+    for (const grp of g.groups) {
+      const end = Math.min(grp.start + grp.count, src.length / 3);
+      for (let v = grp.start; v < end; v += 3) {
+        const P = (k) => [src[(v + k) * 3], src[(v + k) * 3 + 1], src[(v + k) * 3 + 2]];
+        tri(P(0), P(1), P(2), grp.materialIndex === 0 ? subdivide : 0);
+      }
+    }
+    g.dispose();
+    g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+  }
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) pos.setX(i, (pos.getX(i) * halfWidth(pos.getY(i), pos.getZ(i))) / (width / 2));
+  g.deleteAttribute('uv');
+  g.deleteAttribute('normal');
+  mesh.geometry = mergeVertices(g, 1e-4);
+  mesh.geometry.clearGroups();
+  g.dispose();
+  mesh.geometry.computeVertexNormals();
+  return mesh;
+}
+
+/** Flat polygon in (u, v) bent onto the body with to(u, v) -> Vector3 (windows, trim). */
+function skin(points, to, material) {
+  const g = new THREE.ShapeGeometry(new THREE.Shape(points.map(([u, v]) => new THREE.Vector2(u, v))));
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const p = to(pos.getX(i), pos.getY(i));
+    pos.setXYZ(i, p.x, p.y, p.z);
+  }
+  g.computeVertexNormals();
+  return new THREE.Mesh(g, material);
+}
+
+/** z where a contour (list of (z, y)) crosses height y: the front-most (dir 1) or rear-most (dir -1). */
+function contourZ(contour, y, dir) {
+  let best = null;
+  for (let i = 1; i < contour.length; i++) {
+    const [z0, y0] = contour[i - 1];
+    const [z1, y1] = contour[i];
+    if ((y - y0) * (y - y1) > 0 || y0 === y1) continue;
+    const z = z0 + ((y - y0) / (y1 - y0)) * (z1 - z0);
+    if (best == null || z * dir > best * dir) best = z;
+  }
+  return best;
+}
+
+/** Group placed on the nose/tail at height y, tilted to the surface: local +z faces outwards. */
+function onFace(contour, y, dir, x, out) {
+  const z = contourZ(contour, y, dir);
+  const slope = (contourZ(contour, y + 0.02, dir) - contourZ(contour, y - 0.02, dir)) / 0.04; // dz/dy
+  const g = new THREE.Group();
+  g.position.set(x, y, z + dir * out);
+  g.rotation.y = dir > 0 ? 0 : Math.PI;
+  g.rotation.x = Math.atan(slope); // lean with the surface
+  return g;
+}
+
+function at(mesh, x, y, z) {
+  mesh.position.set(x, y, z);
+  return mesh;
+}
+
+function disc(r, material, depth = 0.02, seg = 24) {
+  return new THREE.Mesh(new THREE.CylinderGeometry(r, r, depth, seg).rotateX(Math.PI / 2), material);
+}
+
+export function buildGolf4({ frontAxle: F, rearAxle: Rr, wheelR }) {
+  const group = new THREE.Group();
+  const M = materials('#c4c7cb');
+  M.paint.metalness = 0.5;
+  M.brake.side = THREE.DoubleSide;
+  const glassS = new THREE.MeshPhysicalMaterial({ color: '#2c3946', roughness: 0.08, metalness: 0.4, clearcoat: 1, side: THREE.DoubleSide });
+  const blackS = new THREE.MeshStandardMaterial({ color: '#0d0e10', roughness: 0.5, side: THREE.DoubleSide });
+  const trimS = new THREE.MeshStandardMaterial({ color: '#6f7278', roughness: 0.5, metalness: 0.2, side: THREE.DoubleSide });
+  const smoked = new THREE.MeshStandardMaterial({ color: '#3d0a0e', roughness: 0.15, side: THREE.DoubleSide });
+  const clear = new THREE.MeshPhysicalMaterial({ color: '#ffffff', roughness: 0.02, transparent: true, opacity: 0.18, clearcoat: 1 });
+  const reflector = new THREE.MeshStandardMaterial({ color: '#d3d8df', roughness: 0.2, metalness: 0.3, emissive: '#2c3036', side: THREE.DoubleSide });
+  const W = 1.735;
+  const HW = W / 2;
+  // Profile measured off a side photo of a 3-door Mk4, scaled by the 2,511 mm wheelbase (z values
+  // assume the Golf spec: front axle +0.95, rear axle -1.56). Contours sit inside the bevel, which
+  // adds OUT all round.
+  const BEVEL = 0.06;
+  const OUT = BEVEL * 0.8;
+  const front = F + 0.675;
+  const rear = -(Rr + 0.65);
+  const archR = wheelR + 0.045;
+  const archY = wheelR;
+  const sill = 0.2;
+
+  // Lower body: rear bumper, tail panel, waist, hood, nose, front bumper (rear -> front).
+  const upper = [
+    ...spline([[rear + 0.06, 0.25], [rear + 0.03, 0.38], [rear, 0.55], [rear + 0.03, 0.63], [rear + 0.09, 0.675], [rear + 0.1, 0.8], [rear + 0.1, 0.9], [rear + 0.145, 0.975]], 14),
+    [-1.7, 0.93],
+    [-0.8, 0.9],
+    [0.45, 0.882],
+    ...spline([[0.52, 0.885], [1.0, 0.83], [1.3, 0.755], [1.5, 0.68], [front - 0.06, 0.63], [front - 0.025, 0.56], [front, 0.46], [front - 0.015, 0.36], [front - 0.055, 0.25], [front - 0.1, 0.21]], 18),
+  ];
+  const lowerHW = (y, z) => {
+    let f = 1;
+    const tf = clamp01((z - 1.1) / (front - 1.1));
+    f -= 0.11 * tf * tf; // rounded nose in plan view
+    const tr = clamp01((-z - 1.75) / (-rear - 1.75));
+    f -= 0.12 * tr * tr;
+    const ts = clamp01((y - 0.68) / 0.3);
+    f -= 0.08 * ts * ts; // shoulder rolls in towards the waist and hood
+    f -= 0.03 * clamp01((0.36 - y) / 0.14); // tucked-in sills and bumper bottoms
+    return HW * f;
+  };
+  const under = [
+    [rear + 0.09, sill],
+    [-Rr - archR, sill],
+    ...archPoints(-Rr, archR, archY, sill),
+    [-Rr + archR, sill],
+    [F - archR, sill],
+    ...archPoints(F, archR, archY, sill),
+    [F + archR, sill],
+    [front - 0.12, sill],
+  ];
+  group.add(sculpt([...under, ...upper.slice().reverse()], W, BEVEL, M.paint, lowerHW, 4));
+  // Laid onto the flanks: a polygon in (z, y) following the body's side surface.
+  const flank = (s, off = 0.004) => (z, y) => new THREE.Vector3(s * (lowerHW(y, z) + off), y, z);
+
+  // Greenhouse (body colour), narrowing towards the roof; windows are laid on top of it.
+  const ghHW = (y) => 0.79 - 0.17 * clamp01((y - 0.9) / 0.45);
+  const WS = [[0.53, 0.895], [-0.04, 1.285]]; // windshield base, top
+  const HATCH = [[rear + 0.15, 0.975], [-1.79, 1.285]]; // tailgate glass bottom, top
+  const roofLine = spline([WS[1], [-0.25, 1.325], [-0.6, 1.348], [-1.2, 1.35], [-1.6, 1.33], [-1.74, 1.305], HATCH[1]], 16);
+  group.add(sculpt([WS[0], ...roofLine, HATCH[0], [rear + 0.2, 0.86], [0.53, 0.86]], 1.58, 0.02, M.paint, (y) => ghHW(y)));
+
+  // Side windows: black frame and B-pillar, door glass, and the 3-door's curved quarter glass.
+  for (const s of [-1, 1]) {
+    const onGH = (off) => (z, y) => new THREE.Vector3(s * (ghHW(y) + off), y, z);
+    group.add(skin([[0.42, 0.86], [0.42, 0.885], [-0.16, 1.305], [-0.75, 1.322], [-1.0, 1.322], [-1.42, 1.312], ...spline([[-1.42, 1.312], [-1.52, 1.25], [-1.585, 1.1], [-1.615, 0.92]], 6).slice(1), [-1.615, 0.86]], onGH(0.022), blackS));
+    group.add(skin([[0.3, 0.915], [-0.15, 1.28], [-0.7, 1.295], [-0.7, 0.915]], onGH(0.03), glassS));
+    group.add(skin([[-0.8, 0.93], [-0.8, 1.295], [-1.38, 1.288], ...spline([[-1.38, 1.288], [-1.48, 1.24], [-1.545, 1.11], [-1.575, 0.95]], 6).slice(1)], onGH(0.03), glassS));
+  }
+  // Windshield and tailgate glass: quads on the sloped greenhouse faces, pushed out along their normal.
+  const slopeSkin = ([[zb, yb], [zt, yt]], poly, off, material) => {
+    const n = new THREE.Vector2(yt - yb, zb - zt).normalize(); // (z, y) normal
+    if (n.y < 0) n.negate();
+    return skin(poly, (u, t) => {
+      const y = yb + (yt - yb) * t;
+      return new THREE.Vector3(u * ghHW(y), y + n.y * off, zb + (zt - zb) * t + n.x * off);
+    }, material);
+  };
+  group.add(slopeSkin(WS, [[-0.95, 0.02], [0.95, 0.02], [0.86, 0.97], [-0.86, 0.97]], 0.022, glassS));
+  group.add(slopeSkin(HATCH, [[-0.88, 0.06], [0.88, 0.06], [0.8, 0.92], [-0.8, 0.92]], 0.022, glassS));
+  const wiper = box(0.45, 0.015, 0.02, M.black, 0.08, 1.06, -2.03); // on the tailgate glass
+  wiper.rotation.z = 0.25;
+  group.add(wiper);
+  const lipR = box(1.1, 0.03, 0.1, M.paint, 0, 1.3, -1.8); // roof spoiler over the tailgate
+  lipR.rotation.x = -0.3;
+  group.add(lipR);
+  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.007, 0.4, 5), M.black);
+  antenna.position.set(0, 1.35 + 0.2 * Math.cos(0.58), -1.57 - 0.2 * Math.sin(0.58));
+  antenna.rotation.x = -0.58;
+  group.add(antenna);
+
+  // Front (from straight-on photos): oval twin-lens headlights at the corners, a full-width grille
+  // of four chrome bars with a big badge between them, a crease under the lights, plate, three
+  // slatted intakes and a dark lower lip.
+  const ellipse = (w, h, material) => {
+    const sh = new THREE.Shape();
+    sh.absellipse(0, 0, w / 2, h / 2, 0, Math.PI * 2);
+    return new THREE.Mesh(new THREE.ShapeGeometry(sh, 24), material);
+  };
+  const slats = (grp, w, h, n) => {
+    grp.add(box(w, h, 0.02, M.black, 0, 0, 0));
+    for (let k = 1; k < n; k++) grp.add(box(w - 0.02, 0.008, 0.01, M.trim, 0, -h / 2 + (k * h) / n, 0.012));
+  };
+  const vw = (grp, r, z) => {
+    // Round badge: chrome disc, dark field, chrome ring and the V/W strokes.
+    grp.add(at(disc(r, M.chrome, 0.02), 0, 0, z), at(disc(r * 0.83, M.black, 0.02), 0, 0, z + 0.004));
+    grp.add(at(new THREE.Mesh(new THREE.TorusGeometry(r * 0.7, r * 0.08, 4, 24), M.chrome), 0, 0, z + 0.016));
+    for (const [x, y, a] of [[-0.3, 0.12, 0.38], [0.3, 0.12, -0.38], [-0.16, -0.18, -0.45], [0.16, -0.18, 0.45]]) {
+      grp.add(box(r * 0.12, r * 1.0, 0.008, M.chrome, x * r, y * r, z + 0.016).rotateZ(a));
+    }
+  };
+  for (const s of [-1, 1]) {
+    const head = onFace(upper, 0.645, 1, s * 0.585, OUT + 0.02);
+    head.rotation.x *= 0.6; // stands more upright than the nose: faces the road
+    head.rotation.y = -s * 0.18; // follows the rounded corner
+    head.add(at(ellipse(0.39, 0.195, M.black), 0, 0, -0.004)); // dark surround
+    head.add(at(ellipse(0.37, 0.175, reflector), 0, 0, 0)); // chrome bowl
+    head.add(at(disc(0.06, M.chrome), s * 0.085, 0.005, 0.01), at(disc(0.048, M.lamp), s * 0.085, 0.005, 0.016)); // main beam (outer)
+    head.add(at(disc(0.052, M.chrome), -s * 0.085, 0.005, 0.01), at(disc(0.04, M.lamp), -s * 0.085, 0.005, 0.016)); // dipped (inner)
+    head.add(at(disc(0.024, M.amber), 0, 0.035, 0.012), at(disc(0.022, M.lamp), 0, -0.04, 0.012)); // indicator, fog
+    head.add(at(ellipse(0.37, 0.175, clear), 0, 0, 0.03));
+    group.add(head);
+    const side = onFace(upper, 0.33, 1, s * 0.555, OUT);
+    slats(side, 0.27, 0.09, 4);
+    group.add(side);
+  }
+  const grille = onFace(upper, 0.645, 1, 0, OUT + 0.012);
+  grille.rotation.x *= 0.6;
+  grille.add(box(0.8, 0.11, 0.02, M.black, 0, 0, 0));
+  for (const y of [-0.042, -0.014, 0.014, 0.042]) grille.add(box(0.78, 0.012, 0.012, M.chrome, 0, y, 0.014));
+  vw(grille, 0.072, 0.026);
+  group.add(grille);
+  const crease = onFace(upper, 0.555, 1, 0, OUT - 0.004);
+  crease.add(box(1.45, 0.008, 0.02, M.black, 0, 0, 0));
+  group.add(crease);
+  const plate = onFace(upper, 0.45, 1, 0, OUT);
+  plate.add(box(0.52, 0.11, 0.02, M.white, 0, 0, 0), box(0.54, 0.125, 0.012, M.black, 0, 0, -0.006));
+  group.add(plate);
+  const intake = onFace(upper, 0.33, 1, 0, OUT);
+  slats(intake, 0.7, 0.1, 4);
+  group.add(intake);
+  const lip = onFace(upper, 0.24, 1, 0, OUT - 0.012);
+  lip.add(box(1.45, 0.06, 0.03, M.trim, 0, 0, 0));
+  group.add(lip);
+
+  // Rear (from straight-on photos): three-tier tail lights (red / smoked / red) with a vertical
+  // inner edge, wrapping onto the flanks; tailgate shut line round the badge and handle; plate in
+  // a recess between two bumper strips; black valance.
+  for (const s of [-1, 1]) {
+    const tail = onFace(upper, 0.8, -1, s * 0.645, OUT + 0.005);
+    tail.rotation.y += s * 0.12;
+    tail.add(box(0.28, 0.065, 0.03, M.brake, 0, 0.072, 0));
+    tail.add(box(0.28, 0.07, 0.03, smoked, 0, 0.004, 0));
+    tail.add(box(0.28, 0.07, 0.03, M.brake, 0, -0.066, 0));
+    group.add(tail);
+    group.add(skin([[rear + 0.13, 0.7], [-1.93, 0.7], [-1.97, 0.85], [rear + 0.13, 0.85]], flank(s, 0.012), M.brake));
+    group.add(skin([[rear + 0.13, 0.85], [-1.97, 0.85], [-1.99, 0.905], [rear + 0.13, 0.905]], flank(s, 0.012), smoked));
+    group.add(skin([[rear + 0.05, 0.535], [-Rr - archR - 0.02, 0.535], [-Rr - archR - 0.02, 0.575], [rear + 0.05, 0.575]], flank(s, 0.012), trimS)); // bumper strip
+    const strip = onFace(upper, 0.555, -1, s * 0.56, OUT);
+    strip.rotation.y += s * 0.1;
+    strip.add(box(0.38, 0.045, 0.03, trimS, 0, 0, 0));
+    group.add(strip);
+    const shut = onFace(upper, 0.79, -1, s * 0.515, OUT);
+    shut.add(box(0.008, 0.25, 0.02, M.black, 0, 0, 0)); // tailgate edge beside the light
+    group.add(shut);
+    const name = onFace(upper, 0.83, -1, s * 0.33, OUT);
+    name.add(box(0.12, 0.02, 0.01, M.chrome, 0, 0, 0)); // GOLF / GTI script
+    group.add(name);
+  }
+  const gate = onFace(upper, 0.668, -1, 0, OUT - 0.003);
+  gate.add(box(1.03, 0.008, 0.02, M.black, 0, 0, 0)); // tailgate bottom edge
+  group.add(gate);
+  const badge = onFace(upper, 0.83, -1, 0, OUT);
+  vw(badge, 0.065, 0);
+  group.add(badge);
+  const handle = onFace(upper, 0.715, -1, 0, OUT);
+  handle.add(box(0.15, 0.045, 0.02, M.chrome, 0, 0, 0), box(0.12, 0.025, 0.01, M.black, 0, 0, 0.011));
+  group.add(handle);
+  const plateR = onFace(upper, 0.5, -1, 0, OUT);
+  plateR.add(box(0.52, 0.11, 0.02, M.white, 0, 0, 0), box(0.6, 0.15, 0.012, M.trim, 0, 0, -0.008));
+  group.add(plateR);
+  const valance = onFace(upper, 0.3, -1, 0, OUT);
+  valance.add(box(1.5, 0.12, 0.03, M.black, 0, 0, 0));
+  group.add(valance);
+  const pipes = [tailpipe(group, M, -0.45, 0.21, rear + 0.04, 0.04)];
+
+  // Flanks: rub strips, black rockers, door shut lines, pull handle, side repeater, mirrors; fuel cap
+  // on the right (-x).
+  const z0 = F - archR - 0.03;
+  const z1 = -Rr + archR + 0.03;
+  for (const s of [-1, 1]) {
+    group.add(skin([[z1, 0.535], [z0, 0.535], [z0, 0.565], [z1, 0.565]], flank(s, 0.01), trimS));
+    group.add(skin([[z1, 0.2], [z0, 0.2], [z0, 0.235], [z1, 0.235]], flank(s, 0.006), trimS)); // sill trim
+    for (const z of [0.51, -0.74]) group.add(skin([[z - 0.004, 0.29], [z + 0.004, 0.29], [z + 0.004, 0.88], [z - 0.004, 0.88]], flank(s, 0.003), blackS));
+    group.add(box(0.02, 0.03, 0.17, M.trim, s * (lowerHW(0.79, -0.6) + 0.01), 0.79, -0.6));
+    group.add(box(0.012, 0.025, 0.055, M.amber, s * (lowerHW(0.756, 0.6) + 0.004), 0.756, 0.6));
+    const mirror = new THREE.Group();
+    mirror.position.set(s * (ghHW(0.93) + 0.1), 0.93, 0.3);
+    const shell = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), M.paint);
+    shell.scale.set(0.11, 0.065, 0.07);
+    shell.position.x = s * 0.04;
+    const glass = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2).rotateX(-Math.PI / 2), M.glass);
+    glass.scale.set(0.1, 0.056, 0.03);
+    glass.position.set(s * 0.04, 0, -0.01);
+    mirror.add(shell, glass, box(0.06, 0.05, 0.08, M.black, -s * 0.06, -0.02, 0.01));
+    group.add(mirror);
+  }
+  const cap = disc(0.075, M.paint, 0.012);
+  cap.rotation.y = Math.PI / 2;
+  cap.position.set(-(lowerHW(0.845, -1.81) + 0.004), 0.845, -1.81);
+  const capRing = new THREE.Mesh(new THREE.TorusGeometry(0.076, 0.004, 4, 24).rotateY(Math.PI / 2), M.black);
+  capRing.position.copy(cap.position);
+  group.add(cap, capRing);
+
+  wells(group, M, W, F, Rr, archR, archY);
+  return { group: finishGroup(group), brakeLightMat: M.brake, pipes };
+}
+
+// --- Nissan Skyline GT-R R34 -----------------------------------------------------------------
+// Square, muscular coupé: deep front bumper with a big intake, angular headlights, flared fenders,
+// short rear deck with a tall rear wing, four round tail lights, single big tailpipe. Bayside blue.
+
+export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
+  const group = new THREE.Group();
+  const M = materials('#1d5fbf');
+  const W = 1.785;
+  const front = F + 0.95;
+  const rear = -(Rr + 0.99);
+  const archR = wheelR + 0.08;
+  const archY = wheelR;
+  const sill = 0.17;
+  const body = [
+    ...underside(rear + 0.18, front - 0.1, F, Rr, archR, archY, sill),
+    [front, 0.26],
+    [front + 0.03, 0.47], // deep bumper
+    [front - 0.06, 0.66], // hood leading edge
+    [F + 0.2, 0.75],
+    [F - 0.6, 0.85], // cowl
+    [-0.6, 0.89],
+    [-Rr, 0.94],
+    [rear + 0.35, 0.98], // trunk lid
+    [rear + 0.02, 0.96],
+    [rear, 0.55], // flat tail
+    [rear + 0.06, 0.26],
+  ];
+  group.add(extrude(body, W, 0.05, M.paint)); // smaller bevel: crisp, boxy edges
+  // Flared fenders over all four wheels.
+  const flareMat = M.paint.clone();
+  flareMat.side = THREE.DoubleSide;
+  for (const z of [F, -Rr]) {
+    for (const s of [-1, 1]) {
+      // Open half-tube along x: an arch lip standing out from the side.
+      const flare = new THREE.Mesh(new THREE.CylinderGeometry(archR + 0.03, archR + 0.03, 0.14, 18, 1, true, 0, Math.PI).rotateZ(Math.PI / 2), flareMat);
+      flare.position.set(s * (W / 2 + 0.02), archY, z);
+      group.add(flare);
+    }
+  }
+  const cabin = [
+    [F - 0.6, 0.845],
+    [-0.25, 1.32], // windshield top
+    [-1.05, 1.34], // roof
+    [-1.8, 0.975], // rear window down to the trunk
+    [-1.8, 0.92],
+    [F - 0.6, 0.82],
+  ];
+  group.add(extrude(cabin, 1.42, 0.04, M.glass));
+  group.add(extrude([[-0.27, 1.315], [-0.25, 1.35], [-1.05, 1.365], [-1.09, 1.33]], 1.34, 0.025, M.paint)); // roof
+  for (const s of [-1, 1]) group.add(slab([[-0.95, 0.92], [-1.05, 1.34], [-1.25, 1.27], [-1.4, 0.93]], 0.03, s * 0.775, M.paint)); // C-pillar, outside the glass
+  // Front: angular headlights, big lower intake, GT-R grille, front lip, fender vents.
+  for (const s of [-1, 1]) {
+    const head = box(0.42, 0.1, 0.3, M.lamp, s * 0.6, 0.665, front - 0.14);
+    head.rotation.x = 0.3;
+    head.rotation.y = s * -0.15;
+    group.add(head);
+    group.add(box(0.12, 0.05, 0.04, M.amber, s * 0.78, 0.46, front + 0.06));
+    group.add(box(0.03, 0.12, 0.22, M.black, s * (W / 2 + 0.012), 0.6, F - archR - 0.18)); // fender vent
+  }
+  group.add(box(1.2, 0.2, 0.05, M.black, 0, 0.34, front + 0.06)); // big intake
+  group.add(box(0.5, 0.07, 0.05, M.black, 0, 0.56, front + 0.05)); // grille
+  group.add(box(0.12, 0.04, 0.02, M.chrome, 0, 0.56, front + 0.08)); // badge
+  group.add(box(1.5, 0.03, 0.12, M.black, 0, 0.18, front - 0.02)); // lip
+  // Rear: tall wing, four round tail lights, plate, diffuser, one big tailpipe.
+  const wing = box(1.66, 0.04, 0.3, M.paint, 0, 1.2, rear + 0.2);
+  wing.rotation.x = -0.1;
+  group.add(wing);
+  for (const s of [-1, 1]) {
+    group.add(box(0.05, 0.25, 0.16, M.paint, s * 0.6, 1.07, rear + 0.2));
+    group.add(box(0.03, 0.14, 0.34, M.paint, s * 0.83, 1.18, rear + 0.2)); // end plates
+    for (const x of [0.38, 0.7]) {
+      const light = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.105, 0.04, 20).rotateX(Math.PI / 2), M.brake);
+      light.position.set(s * x, 0.76, rear - 0.065);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.012, 6, 20), M.trim);
+      ring.position.set(s * x, 0.76, rear - 0.085);
+      group.add(light, ring);
+    }
+  }
+  group.add(box(0.52, 0.12, 0.02, M.white, 0, 0.5, rear - 0.07));
+  group.add(box(1.4, 0.08, 0.3, M.black, 0, 0.2, rear + 0.1)); // diffuser
+  const pipes = [tailpipe(group, M, 0.55, 0.24, rear - 0.1, 0.065)];
+  sides(group, M, { width: W, F, Rr, archR, mirrorZ: F - 0.7, mirrorY: 0.95, handleZ: -0.75, handleY: 0.8 });
+  wells(group, M, W, F, Rr, archR, archY);
+  return { group: finishGroup(group), brakeLightMat: M.brake, pipes, rimColor: '#80848c' };
 }

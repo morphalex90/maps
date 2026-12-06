@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { World } from './world.js';
 import { Car } from './car.js';
+import { CARS, carById } from './cars.js';
 import { CarAudio } from './audio.js';
 import { Dashboard } from './dashboard.js';
 import { Minimap } from './minimap.js';
@@ -115,7 +116,8 @@ async function start() {
   };
   world.onChange();
 
-  const car = new Car();
+  const CAR_KEY = 'car';
+  const car = new Car(carById(localStorage.getItem(CAR_KEY)));
   scene.add(car.object, car.exhaust.object);
   const sizeSmoke = () => car.exhaust.setViewport(innerHeight * renderer.getPixelRatio(), camera.fov);
   sizeSmoke();
@@ -124,6 +126,29 @@ async function start() {
   respawn();
   if (import.meta.env.DEV) window.game = { car, camera, world, renderer, scene }; // debugging hook
   addEventListener('keydown', (e) => !typing(e) && e.code === 'KeyR' && respawn());
+
+  // C cycles through the garage; the choice is remembered.
+  const toast = document.getElementById('toast');
+  let toastTimer = 0;
+  const showCar = () => {
+    toast.innerHTML = '';
+    const name = document.createElement('b');
+    name.textContent = car.spec.name;
+    const blurb = document.createElement('span');
+    blurb.textContent = car.spec.blurb;
+    toast.append(name, blurb);
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2500);
+  };
+  addEventListener('keydown', (e) => {
+    if (typing(e) || e.code !== 'KeyC' || e.repeat) return;
+    const next = CARS[(CARS.indexOf(car.spec) + 1) % CARS.length];
+    car.setSpec(next);
+    localStorage.setItem(CAR_KEY, next.id);
+    showCar();
+  });
+  showCar();
 
   // Sound starts with the first key press (browsers block audio until the user interacts).
   const audio = new CarAudio();
@@ -134,6 +159,46 @@ async function start() {
   });
   addEventListener('pointerdown', () => audio.start());
   if (import.meta.env.DEV) window.game.audio = audio;
+
+  // Orbit camera: drag (mouse or touch) to circle the car, wheel to zoom, double-click to reset.
+  // The view eases back behind the car once it's moving and you've let go for a moment.
+  const DEFAULT_PITCH = Math.atan2(4.5, 11);
+  const DEFAULT_DIST = Math.hypot(4.5, 11);
+  const orbit = { yaw: 0, pitch: DEFAULT_PITCH, dist: DEFAULT_DIST, dragging: false, idle: 0, x: 0, y: 0 };
+  const canvas = renderer.domElement;
+  canvas.style.touchAction = 'none';
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.button !== 2) return;
+    orbit.dragging = true;
+    orbit.x = e.clientX;
+    orbit.y = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+    canvas.style.cursor = 'grabbing';
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!orbit.dragging) return;
+    orbit.yaw -= (e.clientX - orbit.x) * 0.006;
+    orbit.pitch = Math.min(1.45, Math.max(0.02, orbit.pitch + (e.clientY - orbit.y) * 0.005));
+    orbit.x = e.clientX;
+    orbit.y = e.clientY;
+    orbit.idle = 0;
+  });
+  const endDrag = () => {
+    orbit.dragging = false;
+    canvas.style.cursor = '';
+  };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      orbit.dist = Math.min(40, Math.max(3.5, orbit.dist * Math.exp(e.deltaY * 0.001)));
+    },
+    { passive: false },
+  );
+  canvas.addEventListener('dblclick', () => Object.assign(orbit, { yaw: 0, pitch: DEFAULT_PITCH, dist: DEFAULT_DIST }));
 
   const fwd = new THREE.Vector3();
   const camTarget = new THREE.Vector3();
@@ -165,11 +230,22 @@ async function start() {
       world.update(car.position.x, car.position.z);
     }
 
+    // Back to the chase view after 1.5 s without dragging while driving.
+    orbit.idle += dt;
+    if (!orbit.dragging && orbit.idle > 1.5 && Math.abs(car.speed) > 3) {
+      const k = 1 - Math.exp(-dt * 2);
+      orbit.yaw = Math.atan2(Math.sin(orbit.yaw), Math.cos(orbit.yaw)) * (1 - k);
+      orbit.pitch += (DEFAULT_PITCH - orbit.pitch) * k;
+    }
     fwd.set(Math.sin(car.heading), 0, Math.cos(car.heading));
-    camTarget.copy(car.position).addScaledVector(fwd, -11).setY(car.position.y + 4.5);
-    camera.position.lerp(camTarget, 1 - Math.exp(-dt * 5));
-    camera.position.y = Math.max(camera.position.y, world.heightAt(camera.position.x, camera.position.z) + 1.5);
-    lookAt.copy(car.position).addScaledVector(fwd, 4).setY(car.position.y + 1.5);
+    const a = car.heading + orbit.yaw;
+    const flat = orbit.dist * Math.cos(orbit.pitch);
+    camTarget.set(car.position.x - Math.sin(a) * flat, car.position.y + orbit.dist * Math.sin(orbit.pitch), car.position.z - Math.cos(a) * flat);
+    camera.position.lerp(camTarget, 1 - Math.exp(-dt * (orbit.dragging ? 25 : 5)));
+    camera.position.y = Math.max(camera.position.y, world.heightAt(camera.position.x, camera.position.z) + 0.4);
+    // Look ahead of the car in the chase view, at the car itself when orbiting round it.
+    const ahead = 4 * Math.max(0, Math.cos(orbit.yaw)) * Math.min(1, orbit.dist / DEFAULT_DIST);
+    lookAt.copy(car.position).addScaledVector(fwd, ahead).setY(car.position.y + 0.9 + 0.6 * Math.max(0, Math.cos(orbit.yaw)));
     camera.lookAt(lookAt);
     // NOS: the view widens a little, for a sense of speed.
     const fov = car.nosActive ? 76 : 65;

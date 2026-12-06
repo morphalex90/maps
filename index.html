@@ -34,6 +34,10 @@
       #altitude { font-size: 14px; margin-top: 2px; }
       #coords { font-size: 12px; opacity: 0.8; }
       #help { position: fixed; top: 12px; right: 16px; text-align: right; max-width: calc(50vw - 240px); color: #fff; font-size: 13px; text-shadow: 0 1px 3px #000a; }
+      #toast { position: fixed; top: 22%; left: 50%; transform: translateX(-50%); text-align: center; color: #fff; text-shadow: 0 2px 8px #000c; pointer-events: none; opacity: 0; transition: opacity 0.4s; }
+      #toast.show { opacity: 1; }
+      #toast b { display: block; font: italic 800 30px system-ui, sans-serif; }
+      #toast span { font-size: 14px; opacity: 0.9; }
       #fps { position: fixed; top: 12px; left: 16px; color: #fff; font: 600 13px ui-monospace, monospace; text-shadow: 0 1px 3px #000a; pointer-events: none; }
       #credit { position: fixed; right: 8px; bottom: 6px; font-size: 11px; background: #fffc; padding: 2px 6px; border-radius: 3px; }
       #credit a { color: #333; }
@@ -43,7 +47,8 @@
   <body>
     <div id="loading">Building city…</div>
     <div id="fps"></div>
-    <div id="help">WASD / arrows drive · Space handbrake · Shift NOS · R respawn · M mute · +/− minimap zoom · / search</div>
+    <div id="toast"></div>
+    <div id="help">WASD / arrows drive · Space handbrake · Shift NOS · C change car · R respawn · M mute · drag to look around, wheel to zoom · +/− minimap zoom · / search</div>
     <div id="search">
       <input type="search" placeholder="Search an address or place…  ( / )" autocomplete="off" spellcheck="false" aria-label="Search address" />
       <ul hidden></ul>

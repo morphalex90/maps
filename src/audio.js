@@ -1,8 +1,6 @@
 // Car sounds synthesised with Web Audio (no sound files): engine, intake, wind, tyre screech, NOS hiss.
 // Browsers only allow audio after a user gesture, so start() is called on the first key press.
 
-const CYLINDERS = 6; // V6
-
 export class CarAudio {
   muted = false;
   ctx = null;
@@ -78,12 +76,12 @@ export class CarAudio {
 
     // Engine pitch follows rpm (smoothed a little: real revs don't jump).
     this.rpm += (car.rpm - this.rpm) * Math.min(1, dt * 18);
-    const firing = (this.rpm / 60) * (CYLINDERS / 2); // Hz
+    const firing = (this.rpm / 60) * (car.spec.CYLINDERS / 2); // Hz
     const ratios = [1, 1.012, 0.5, 2];
     this.oscs.forEach((o, i) => set(o.frequency, firing * ratios[i], 0.02));
     const shifting = car.shiftTimer > 0;
     const load = shifting ? 0.15 : car.throttle;
-    const revs = Math.min(1, this.rpm / 6700);
+    const revs = Math.min(1, this.rpm / (car.spec.REDLINE - 300));
     set(this.engineGain.gain, 0.14 + 0.22 * load + 0.1 * revs);
     set(this.engineFilter.frequency, 250 + 1800 * load * (0.4 + revs) + 500 * revs, 0.05);
 
@@ -95,10 +93,10 @@ export class CarAudio {
     set(this.wind.filter.frequency, 300 + speed * 12);
 
     // Tyre screech from sideways sliding (either axle) or locked wheels (handbrake).
-    const rearSlide = Math.abs(car.vy - 1.48 * car.yawRate);
+    const rearSlide = Math.abs(car.vy - car.spec.CG_REAR * car.yawRate);
     const cs = Math.cos(car.steer);
     const sn = Math.sin(car.steer);
-    const frontSlide = Math.abs((car.vy + 0.99 * car.yawRate) * cs - car.vx * sn);
+    const frontSlide = Math.abs((car.vy + car.spec.CG_FRONT * car.yawRate) * cs - car.vx * sn);
     let slide = Math.max(rearSlide, frontSlide);
     if (car.handbrakeLocked) slide = Math.max(slide, Math.abs(car.vx));
     const skid = speed > 2 ? Math.max(0, Math.min(1, (slide - 1.2) / 4)) : 0;

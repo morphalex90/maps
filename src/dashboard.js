@@ -1,8 +1,6 @@
 // Instrument cluster: rev counter dial with needle, N2O bar on the rim, gear, digital speed, odometer.
 // Drawn on a small canvas; the odometer total is kept in localStorage.
 
-const MAX_RPM = 8000;
-const REDLINE = 7000; // 6G72 redline
 const ODO_KEY = 'odometer-km';
 
 export class Dashboard {
@@ -10,7 +8,7 @@ export class Dashboard {
     this.canvas = canvas;
     this.g = canvas.getContext('2d');
     this.odo = parseFloat(localStorage.getItem(ODO_KEY)) || 0; // km
-        this.saved = 0;
+    this.saved = 0;
     this.last = null;
     this.needle = 0; // smoothed rpm
     this.resize();
@@ -46,13 +44,15 @@ export class Dashboard {
     const kmh = Math.abs(car.speed) * 3.6;
     // The needle shows revs (smoothed like a real gauge needle).
     this.needle += (car.rpm - this.needle) * Math.min(1, dt * 14);
+    const REDLINE = car.spec.REDLINE;
+    const MAX_RPM = (Math.ceil(REDLINE / 1000) + 1) * 1000; // dial ends one step past the redline
     const g = this.g;
     g.setTransform(this.scale, 0, 0, this.scale, 0, 0);
     g.clearRect(0, 0, 200, 200);
     const cx = 104;
     const cy = 108;
     const R = 74; // tick ring
-    // Tach sweep: 0 at the bottom, clockwise round the left and top, 8 at the right.
+    // Tach sweep: 0 at the bottom, clockwise round the left and top, max at the right.
     const A0 = (100 * Math.PI) / 180;
     const SW = (250 * Math.PI) / 180;
     const ang = (rpm) => A0 + SW * Math.max(0, Math.min(1, rpm / MAX_RPM));
@@ -158,7 +158,7 @@ export class Dashboard {
     // Gear with a drive/reverse triangle, big italic speed, units.
     const reverse = car.gear < 0;
     const gear = reverse ? 'R' : Math.abs(car.speed) < 0.3 && !car.throttle ? 'N' : String(car.gear);
-    const shiftCue = !reverse && car.rpm > 6300; // time to shift up (blinks)
+    const shiftCue = !reverse && car.rpm > car.spec.UPSHIFT_RPM - 300; // time to shift up (blinks)
     g.fillStyle = reverse ? '#ff6b61' : shiftCue && Math.floor(performance.now() / 120) % 2 ? '#ffffff' : '#9be35a';
     g.beginPath();
     if (reverse) {
