@@ -30,6 +30,7 @@ const MAX_TREES = 9000;
 const MAX_CROSSINGS = 800;
 const MAX_SHOP_SIGNS = 1500;
 const MAX_PARKED = 3000;
+const PROP_STRIDE = 8;
 // Furniture that blocks the car: half-extents along / across the road.
 const FURNITURE_COLLISION = { busStop: [1.7, 0.9], bollard: [0.15, 0.15], phone: [0.5, 0.5], recycling: [1.8, 0.6] };
 
@@ -73,8 +74,9 @@ async function buildTile({ z, x, y, buffer, origin }) {
   let spawn = null;
   let buildings = 0;
 
-  const addProp = (type, p, rot = 0, scale = 1, scaleY = 1, y = heightAt(p[0], p[1])) => {
-    (props[type] ??= []).push(p[0], y, -p[1], rot, scale, scaleY);
+  // Per instance: x, y, z, rotY, scale, scaleY, pitch (about local Z), roll (about local X).
+  const addProp = (type, p, rot = 0, scale = 1, scaleY = 1, y = heightAt(p[0], p[1]), pitch = 0, roll = 0) => {
+    (props[type] ??= []).push(p[0], y, -p[1], rot, scale, scaleY, pitch, roll);
   };
   /** Collision square/box (world segments) around a prop. */
   const addBox = (p, rot, hx, hz) => {
@@ -403,14 +405,21 @@ async function buildTile({ z, x, y, buffer, origin }) {
     const box = FURNITURE_COLLISION[item.type];
     if (box) {
       const arr = props[item.type];
-      const o = arr.length - 6;
+      const o = arr.length - PROP_STRIDE;
       addBox([arr[o], -arr[o + 2]], arr[o + 3], box[0], box[1]);
     }
   }
   // Parking: car-park stalls along parking aisles, then kerbside bays on residential streets.
+  // Parked cars sit on the street slope: height, pitch and roll from the ground under the wheels.
   const addCar = (p, d) => {
     const rot = Math.atan2(d[1], d[0]);
-    addProp('parkedCar', p, rot, 1, 1, heightAt(p[0], p[1]) + LIFT.road);
+    const at = (u, v) => heightAt(p[0] + d[0] * u + d[1] * v, p[1] + d[1] * u - d[0] * v); // v = to the right
+    const hf = at(1.35, 0);
+    const hb = at(-1.35, 0);
+    const hr = at(0, 0.82);
+    const hl = at(0, -0.82);
+    const y = (hf + hb + hl + hr) / 4 + LIFT.road;
+    addProp('parkedCar', p, rot, 1, 1, y, Math.atan2(hf - hb, 2.7), Math.atan2(hl - hr, 1.64));
     addBox(p, rot, 2.1, 0.9);
   };
   const markY = lifted(LIFT.road + 0.03);
@@ -419,11 +428,11 @@ async function buildTile({ z, x, y, buffer, origin }) {
 
   placeLamps(carRoads, occ, addProp, MAX_LAMPS);
   placeAvenueTrees(carRoads, occ, addProp, MAX_TREES / 3);
-  let trees = props.tree ? props.tree.length / 6 : 0;
+  let trees = props.tree ? props.tree.length / PROP_STRIDE : 0;
   for (const { poly, kind } of treeAreas) trees += placeAreaTrees(poly, kind, occ, addProp, Math.max(0, MAX_TREES - trees));
   for (const type of ['tree', 'conifer']) {
     const arr = props[type] ?? [];
-    for (let o = 0; o < arr.length; o += 6) addBox([arr[o], -arr[o + 2]], 0, 0.3, 0.3);
+    for (let o = 0; o < arr.length; o += PROP_STRIDE) addBox([arr[o], -arr[o + 2]], 0, 0.3, 0.3);
   }
 
   return finish();
@@ -469,7 +478,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         signs,
         spawn,
         minimap,
-        stats: { buildings, props: Object.fromEntries(Object.entries(propArrs).map(([k, v]) => [k, v.length / 6])) },
+        stats: { buildings, props: Object.fromEntries(Object.entries(propArrs).map(([k, v]) => [k, v.length / PROP_STRIDE])) },
       },
     };
   }

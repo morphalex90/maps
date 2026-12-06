@@ -143,7 +143,7 @@ const geometries = new Map();
 const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 });
 
 /**
- * props: { type: Float32Array [x, y, z, rotY, scale, scaleY] * count } (world coordinates).
+ * props: { type: Float32Array [x, y, z, rotY, scale, scaleY, pitch, roll] * count } (world coordinates).
  * Returns { group, dispose }.
  */
 export function buildProps(props) {
@@ -153,18 +153,19 @@ export function buildProps(props) {
   const q = new THREE.Quaternion();
   const pos = new THREE.Vector3();
   const scl = new THREE.Vector3();
-  const up = new THREE.Vector3(0, 1, 0);
+  const euler = new THREE.Euler();
   const tint = new THREE.Color();
 
   for (const [type, arr] of Object.entries(props)) {
-    const count = arr.length / 6;
+    const count = arr.length / 8;
     if (!count || !MODELS[type]) continue;
     if (!geometries.has(type)) geometries.set(type, MODELS[type]());
     const mesh = new THREE.InstancedMesh(geometries.get(type), material, count);
     for (let i = 0; i < count; i++) {
-      const o = i * 6;
+      const o = i * 8;
       pos.set(arr[o], arr[o + 1], arr[o + 2]);
-      q.setFromAxisAngle(up, arr[o + 3]);
+      // Yaw, then tilt in the prop's own frame: pitch lifts local +X, roll lowers local +Z (right side).
+      q.setFromEuler(euler.set(arr[o + 7], arr[o + 3], arr[o + 6], 'YZX'));
       scl.set(arr[o + 4], arr[o + 4] * arr[o + 5], arr[o + 4]);
       mesh.setMatrixAt(i, m.compose(pos, q, scl));
       if (type === 'parkedCar') {

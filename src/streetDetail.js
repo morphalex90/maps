@@ -315,6 +315,18 @@ export class Occupancy {
     return hit;
   }
 
+  /** Any building footprint (bounding box) within r meters. */
+  nearBuilding(p, r) {
+    let hit = false;
+    this.#cells(p[0] - r, p[1] - r, p[0] + r, p[1] + r, (k) => {
+      if (hit) return;
+      hit = (this.buildings.get(k) ?? []).some(
+        (b) => Math.hypot(Math.max(b.x0 - p[0], 0, p[0] - b.x1), Math.max(b.y0 - p[1], 0, p[1] - b.y1)) < r,
+      );
+    });
+    return hit;
+  }
+
   /** Parked cars as oriented boxes (4.4 × 2 m), so rows from nearby aisles don't interpenetrate. */
   addCar(c, d) {
     this.#push(this.points, this.#key(c), { p: c, r: 1.6, car: d }); // r keeps lamps and trees out of the bay
@@ -482,7 +494,8 @@ const STALL_D = 5;
 const BAY_L = 5.8; // kerbside (parallel) bay length
 const BAY_W = 2.1;
 const KERB_ROADS = new Set(['minor', 'tertiary']);
-const OCCUPIED = 0.6; // share of spaces with a parked car
+const OCCUPIED = 0.6;
+const KERB_BUILT_UP = 25; // a building this close to the bay // share of spaces with a parked car
 
 /**
  * Car parks: painted stalls on both sides of every parking aisle (the tiles have no stall data,
@@ -547,6 +560,7 @@ export function placeKerbParking(roads, occ, surface, markings, roadY, markY, ro
         if (probes.some((q) => occ.inBuilding(q)) || probes.slice(1).some((q) => occ.onRoad(q, 0.2, r))) return;
         const dir = side > 0 ? d : [-d[0], -d[1]]; // parked with the traffic on that side
         if (occ.nearPoint(c, BAY_L / 2) || !occ.carFits(c, dir)) return;
+        if (!occ.nearBuilding(at(0, inner + BAY_W + 2), KERB_BUILT_UP)) return; // only in built-up streets, not country roads
         const quad = [at(-BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + BAY_W)];
         flatPoly(surface, quad, roadY, roadColor);
         thinLine(markings, at(-BAY_L / 2, inner), at(-BAY_L / 2, inner + BAY_W), markY);
