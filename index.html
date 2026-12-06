@@ -26,6 +26,7 @@
       #speed { font-size: 18px; margin-top: 4px; }
       #coords { font-size: 12px; opacity: 0.8; }
       #help { position: fixed; top: 12px; right: 16px; text-align: right; max-width: calc(50vw - 240px); color: #fff; font-size: 13px; text-shadow: 0 1px 3px #000a; }
+      #fps { position: fixed; top: 12px; left: 16px; color: #fff; font: 600 13px ui-monospace, monospace; text-shadow: 0 1px 3px #000a; pointer-events: none; }
       #credit { position: fixed; right: 8px; bottom: 6px; font-size: 11px; background: #fffc; padding: 2px 6px; border-radius: 3px; }
       #credit a { color: #333; }
       #loading { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; font-size: 18px; color: #234; }
@@ -33,6 +34,7 @@
   </head>
   <body>
     <div id="loading">Building city…</div>
+    <div id="fps"></div>
     <div id="help">WASD / arrows drive · Space handbrake · R respawn · +/− minimap zoom · / search</div>
     <div id="search">
       <input type="search" placeholder="Search an address or place…  ( / )" autocomplete="off" spellcheck="false" aria-label="Search address" />

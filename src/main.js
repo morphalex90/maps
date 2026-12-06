@@ -132,6 +132,9 @@ async function start() {
 
   let hudTimer = 0;
   let streamTimer = 0;
+  const fpsEl = $('fps');
+  let fpsFrames = 0;
+  let fpsStart = performance.now();
   const timer = new THREE.Timer();
   timer.connect(document); // pauses delta while the tab is hidden
   renderer.setAnimationLoop((time) => {
@@ -162,6 +165,17 @@ async function start() {
     }
     minimap.draw(car.position.x, car.position.z, car.heading, world.labels);
     renderer.render(scene, camera);
+
+    // Real frame rate (not the clamped physics dt), refreshed twice a second.
+    fpsFrames++;
+    const now = performance.now();
+    if (now - fpsStart >= 500) {
+      const fps = (fpsFrames * 1000) / (now - fpsStart);
+      fpsEl.textContent = `${Math.round(fps)} FPS · ${(1000 / fps).toFixed(1)} ms`;
+      fpsEl.style.color = fps >= 50 ? '#fff' : fps >= 30 ? '#ffd54f' : '#ff7b6b';
+      fpsFrames = 0;
+      fpsStart = now;
+    }
   });
 }
 

@@ -203,6 +203,7 @@ export class World {
       spawn: r.spawn,
       minimap: r.minimap ? { bitmap: r.minimap.bitmap, bounds: r.bounds } : null,
       buildings: r.stats.buildings,
+      stats: r.stats,
     };
   }
 

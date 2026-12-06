@@ -11,7 +11,7 @@ import { placeSigns } from './signPlacement.js';
 import { fetchHeightmap, makeHeightSampler, buildTerrainMesh } from './terrain.js';
 import {
   Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure,
-  placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture,
+  placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
 
 // OpenMapTiles transportation class -> road width (m). Missing = not drawn.
@@ -29,6 +29,7 @@ const MAX_LAMPS = 6000;
 const MAX_TREES = 9000;
 const MAX_CROSSINGS = 800;
 const MAX_SHOP_SIGNS = 1500;
+const MAX_PARKED = 3000;
 // Furniture that blocks the car: half-extents along / across the road.
 const FURNITURE_COLLISION = { busStop: [1.7, 0.9], bollard: [0.15, 0.15], phone: [0.5, 0.5], recycling: [1.8, 0.6] };
 
@@ -121,8 +122,9 @@ async function buildTile({ z, x, y, buffer, origin }) {
   // --- Roads, rails, bridges -----------------------------------------------------------------
   const carRoads = []; // { pts, width, cls, oneway, bridge, seed }
   const footways = [];
+  const aisles = [];
   each('transportation', (f, E, toLocal) => {
-    const { class: cls, subclass, brunnel, ramp, oneway, layer: lyr } = f.properties;
+    const { class: cls, subclass, brunnel, ramp, oneway, layer: lyr, service } = f.properties;
     if (brunnel === 'tunnel') return;
     if (f.type === 3) {
       if (cls === 'path' && subclass === 'pedestrian') addArea(f, E, toLocal, 'plaza');
@@ -134,10 +136,13 @@ async function buildTile({ z, x, y, buffer, origin }) {
     let width = rail ? 3.4 : foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
     if (!width) return;
     if (ramp) width *= 0.7;
+    const aisle = cls === 'service' && service === 'parking_aisle';
+    if (aisle) width = 5;
     const lift = rail ? (subclass === 'tram' ? LIFT.road : LIFT.foot) : foot ? LIFT.foot : LIFT.road;
 
     for (const raw of lines(f, E, toLocal)) {
       const pts = densify(raw, 6);
+      let road = null;
       const profile = bridge ? bridgeProfile(pts, heightAt, lyr, lift) : null;
       const yAt = profile ? profile.deckAt : lifted(lift);
 
@@ -148,7 +153,9 @@ async function buildTile({ z, x, y, buffer, origin }) {
         map.roads.push({ pts, width, foot });
         if (!foot) {
           const seed = Math.round(pts[0][0] * 3 + pts[0][1] * 5);
-          carRoads.push({ pts, width, cls, oneway: oneway ?? 0, bridge, seed });
+          road = { pts, width, cls, oneway: oneway ?? 0, bridge, seed };
+          carRoads.push(road);
+          if (aisle && !bridge) aisles.push(road);
           addRoadMarkings(markings, pts, { cls, width, oneway }, (e, n) => yAt(e, n) + 0.025);
         } else if (subclass === 'footway' || subclass === 'cycleway') {
           footways.push(pts);
@@ -171,7 +178,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         }
       }
       // Props stay off every road/rail/path surface (bridges don't block the ground below).
-      if (!bridge) occ.addRoad(pts, width / 2, foot ? null : { width, bridge });
+      if (!bridge) occ.addRoad(pts, width / 2, foot ? null : { width, bridge, road });
 
       if (!foot && !rail && !bridge && !NO_SPAWN.has(cls)) {
         for (const p of pts) {
@@ -385,6 +392,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
       if (!road?.info || road.info.bridge || road.dist > road.halfW) continue; // footway segment must lie on a car road
       if (crossings.some((c) => Math.hypot(c[0] - road.foot[0], c[1] - road.foot[1]) < 10)) continue;
       crossings.push(road.foot);
+      occ.addPoint(road.foot, road.info.width / 2 + 1.5); // keeps parking bays off the crossing
       addZebra(markings, road.foot, road.dir, road.info.width, lifted(LIFT.road + 0.03));
     }
   }
@@ -399,6 +407,16 @@ async function buildTile({ z, x, y, buffer, origin }) {
       addBox([arr[o], -arr[o + 2]], arr[o + 3], box[0], box[1]);
     }
   }
+  // Parking: car-park stalls along parking aisles, then kerbside bays on residential streets.
+  const addCar = (p, d) => {
+    const rot = Math.atan2(d[1], d[0]);
+    addProp('parkedCar', p, rot, 1, 1, heightAt(p[0], p[1]) + LIFT.road);
+    addBox(p, rot, 2.1, 0.9);
+  };
+  const markY = lifted(LIFT.road + 0.03);
+  let parked = placeParkingLots(aisles, occ, markings, markY, addCar, MAX_PARKED);
+  parked += placeKerbParking(carRoads, occ, roads, markings, lifted(LIFT.road), markY, COLORS.road, addCar, MAX_PARKED - parked);
+
   placeLamps(carRoads, occ, addProp, MAX_LAMPS);
   placeAvenueTrees(carRoads, occ, addProp, MAX_TREES / 3);
   let trees = props.tree ? props.tree.length / 6 : 0;

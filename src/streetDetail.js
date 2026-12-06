@@ -287,11 +287,13 @@ export class Occupancy {
     return best;
   }
 
-  onRoad(p, margin = 0.3) {
+  /** On any road/path surface (optionally ignoring the road whose info.road is `except`). */
+  onRoad(p, margin = 0.3, except = null) {
     let hit = false;
     this.#cells(p[0] - 1, p[1] - 1, p[0] + 1, p[1] + 1, (k) => {
       if (hit) return;
       for (const s of this.roads.get(k) ?? []) {
+        if (except && s.info?.road === except) continue;
         const dx = s.b[0] - s.a[0];
         const dy = s.b[1] - s.a[1];
         const len2 = dx * dx + dy * dy || 1;
@@ -311,6 +313,34 @@ export class Occupancy {
       if (!hit) hit = (this.points.get(k) ?? []).some((q) => Math.hypot(q.p[0] - p[0], q.p[1] - p[1]) < r + q.r);
     });
     return hit;
+  }
+
+  /** Parked cars as oriented boxes (4.4 × 2 m), so rows from nearby aisles don't interpenetrate. */
+  addCar(c, d) {
+    this.#push(this.points, this.#key(c), { p: c, r: 1.6, car: d }); // r keeps lamps and trees out of the bay
+  }
+
+  carFits(c, d) {
+    let fits = true;
+    this.#cells(c[0] - 5, c[1] - 5, c[0] + 5, c[1] + 5, (k) => {
+      if (!fits) return;
+      for (const q of this.points.get(k) ?? []) {
+        if (!q.car) continue;
+        const dx = q.p[0] - c[0];
+        const dy = q.p[1] - c[1];
+        // Separating-axis test on both boxes' axes (half extents 2.2 × 1.0).
+        const sep = (ax, ay) => {
+          const dist = Math.abs(dx * ax + dy * ay);
+          const ext = (e) => 2.2 * Math.abs(e[0] * ax + e[1] * ay) + 1.0 * Math.abs(-e[1] * ax + e[0] * ay);
+          return dist > ext(d) + ext(q.car);
+        };
+        if (!(sep(d[0], d[1]) || sep(-d[1], d[0]) || sep(q.car[0], q.car[1]) || sep(-q.car[1], q.car[0]))) {
+          fits = false;
+          return;
+        }
+      }
+    });
+    return fits;
   }
 
   free(p, r = 0.5) {
@@ -333,9 +363,10 @@ export function placeLamps(roads, occ, addProp, budget) {
     let side = 1;
     walkAlong(r.pts, spacing, 8 + hash01(r.seed) * 10, (p, d) => {
       if (count >= budget) return;
-      const off = r.width / 2 + 0.7;
       const left = [-d[1], d[0]];
-      const q = [p[0] + left[0] * off * side, p[1] + left[1] * off * side];
+      const at = (off) => [p[0] + left[0] * off * side, p[1] + left[1] * off * side];
+      let q = at(r.width / 2 + 0.7);
+      if (!occ.free(q, 2)) q = at(r.width / 2 + 2.9); // behind a parking lane
       if (occ.free(q, 2)) {
         // Lamp arm (local +X) points back over the road.
         addProp('lamp', q, Math.atan2(-left[1] * side, -left[0] * side));
@@ -356,8 +387,9 @@ export function placeAvenueTrees(roads, occ, addProp, budget) {
     walkAlong(r.pts, 11, 5, (p, d) => {
       for (const side of [1, -1]) {
         if (count >= budget) return;
-        const off = r.width / 2 + 2.2;
-        const q = [p[0] - d[1] * off * side, p[1] + d[0] * off * side];
+        const at = (off) => [p[0] - d[1] * off * side, p[1] + d[0] * off * side];
+        let q = at(r.width / 2 + 2.2);
+        if (!occ.free(q, 1.5)) q = at(r.width / 2 + 4.4); // behind a parking lane
         if (occ.free(q, 1.5)) {
           addProp('tree', q, hash01(q[0] * 3.1 + q[1]) * 6.28, 0.85 + hash01(q[0] + q[1] * 1.7) * 0.4);
           occ.addPoint(q, 1);
@@ -441,4 +473,98 @@ export function placeFurniture(item, occ, addProp) {
   addProp(type, p, rot);
   occ.addPoint(p, FURNITURE_SIZE[type] ?? 0.4);
   return true;
+}
+
+// --- Parking ---------------------------------------------------------------------------------
+
+const STALL_W = 2.5;
+const STALL_D = 5;
+const BAY_L = 5.8; // kerbside (parallel) bay length
+const BAY_W = 2.1;
+const KERB_ROADS = new Set(['minor', 'tertiary']);
+const OCCUPIED = 0.6; // share of spaces with a parked car
+
+/**
+ * Car parks: painted stalls on both sides of every parking aisle (the tiles have no stall data,
+ * but bays line both sides of an aisle almost everywhere). 90° stalls on two-way aisles, 60° on
+ * one-way ones. addCar(p, dir) parks a car centred at p, its length along dir.
+ */
+export function placeParkingLots(aisles, occ, markings, yAt, addCar, budget) {
+  let cars = 0;
+  for (const a of aisles) {
+    const angle = a.oneway ? Math.PI / 6 : 0; // lean from perpendicular
+    const step = STALL_W / Math.cos(angle);
+    for (const side of [1, -1]) {
+      let prev = null; // base point of the previous stall line, if that stall was usable
+      walkAlong(a.pts, step, step / 2, (p, d) => {
+        const out = [-d[1] * side, d[0] * side]; // away from the aisle
+        const lean = a.oneway < 0 ? -1 : 1; // stalls lean with the traffic direction
+        const w = [out[0] * Math.cos(angle) + d[0] * Math.sin(angle) * lean, out[1] * Math.cos(angle) + d[1] * Math.sin(angle) * lean];
+        const base = [p[0] + out[0] * (a.width / 2 + 0.1), p[1] + out[1] * (a.width / 2 + 0.1)];
+        const tip = [base[0] + w[0] * STALL_D, base[1] + w[1] * STALL_D];
+        const ok = !occ.inBuilding(tip) && !occ.onRoad(tip, 0.2) && !occ.nearPoint(tip, 0.5) && occ.carFits(tip, w);
+        if (!ok) {
+          prev = null;
+          return;
+        }
+        thinLine(markings, base, tip, yAt);
+        if (prev) {
+          const c = [(prev[0] + base[0]) / 2 + w[0] * STALL_D / 2, (prev[1] + base[1]) / 2 + w[1] * STALL_D / 2];
+          if (!occ.inBuilding(c) && occ.carFits(c, w)) {
+            if (cars < budget && hash01(c[0] * 1.3 + c[1] * 7.7) < OCCUPIED) {
+              addCar(c, w);
+              cars++;
+            }
+            occ.addCar(c, w); // reserve the stall even when empty
+          }
+        }
+        prev = base;
+      });
+    }
+  }
+  return cars;
+}
+
+/**
+ * Kerbside parallel parking on residential/minor streets (not in the tiles: generated). A parking
+ * lane is added just outside the carriageway, so the drivable width doesn't change. Bays are
+ * skipped at junctions (other roads), crossings, stops, buildings and anything else on the kerb.
+ */
+export function placeKerbParking(roads, occ, surface, markings, roadY, markY, roadColor, addCar, budget) {
+  let cars = 0;
+  for (const r of roads) {
+    if (!KERB_ROADS.has(r.cls) || r.bridge || r.width < 6 || hash01(r.seed + 23) > 0.75) continue;
+    for (const side of [1, -1]) {
+      if (r.cls === 'tertiary' && side === -1 && hash01(r.seed + 5) < 0.5) continue; // often one side only
+      walkAlong(r.pts, BAY_L, 4 + hash01(r.seed + side) * 3, (p, d) => {
+        if (cars >= budget * 1.7) return;
+        const out = [-d[1] * side, d[0] * side];
+        const at = (u, v) => [p[0] + d[0] * u + out[0] * v, p[1] + d[1] * u + out[1] * v];
+        const inner = r.width / 2;
+        const c = at(0, inner + BAY_W / 2);
+        // The whole bay (corners + centre) must be clear of buildings and other roads.
+        const probes = [c, at(-BAY_L / 2, inner + BAY_W), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + 0.3), at(BAY_L / 2, inner + 0.3)];
+        if (probes.some((q) => occ.inBuilding(q)) || probes.slice(1).some((q) => occ.onRoad(q, 0.2, r))) return;
+        const dir = side > 0 ? d : [-d[0], -d[1]]; // parked with the traffic on that side
+        if (occ.nearPoint(c, BAY_L / 2) || !occ.carFits(c, dir)) return;
+        const quad = [at(-BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + BAY_W)];
+        flatPoly(surface, quad, roadY, roadColor);
+        thinLine(markings, at(-BAY_L / 2, inner), at(-BAY_L / 2, inner + BAY_W), markY);
+        thinLine(markings, at(-BAY_L / 2 + 0.05, inner + BAY_W - 0.07), at(BAY_L / 2 - 0.05, inner + BAY_W - 0.07), markY);
+        occ.addCar(c, dir);
+        if (cars < budget && hash01(c[0] * 2.1 - c[1] * 5.9) < OCCUPIED) {
+          addCar(c, dir);
+          cars++;
+        }
+      });
+    }
+  }
+  return cars;
+}
+
+function thinLine(m, a, b, yAt, w = LINE_W) {
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  if (len < 0.01) return;
+  const n = [(-(b[1] - a[1]) / len) * (w / 2), ((b[0] - a[0]) / len) * (w / 2)];
+  flatPoly(m, [[a[0] + n[0], a[1] + n[1]], [b[0] + n[0], b[1] + n[1]], [b[0] - n[0], b[1] - n[1]], [a[0] - n[0], a[1] - n[1]]], yAt, MARK.white);
 }

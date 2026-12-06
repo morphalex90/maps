@@ -112,6 +112,16 @@ const MODELS = {
       [box(0.8, 1.6, 0.5, -2.5, 0.8, 0), '#d6d6d6'],
       [box(0.8, 1.6, 0.5, 2.5, 0.8, 0), '#d6d6d6'],
     ]),
+  // Body is white so the per-instance colour becomes the paint; windows/wheels stay dark.
+  parkedCar: () =>
+    model([
+      [box(4.2, 0.75, 1.8, 0, 0.62, 0), '#ffffff'],
+      [box(2.3, 0.62, 1.66, -0.25, 1.3, 0), '#ffffff'],
+      [box(2.32, 0.46, 1.68, -0.25, 1.3, 0), '#2a3038'],
+      [box(0.04, 0.14, 0.3, 2.1, 0.7, 0.6), '#fff4c8'],
+      [box(0.04, 0.14, 0.3, 2.1, 0.7, -0.6), '#fff4c8'],
+      ...[[1.35, 0.82], [1.35, -0.82], [-1.35, 0.82], [-1.35, -0.82]].map(([x, z]) => [box(0.66, 0.6, 0.24, x, 0.32, z), '#1c1c1c']),
+    ]),
   pillar: () => model([[box(1.2, 1, 1.4, 0, 0.5, 0), '#a9a6a0']]), // scaled vertically to the deck
   trafficLight: () =>
     model([
@@ -125,7 +135,8 @@ const MODELS = {
     ]),
 };
 
-const CAST_SHADOW = new Set(['tree', 'conifer', 'busStop', 'fuel', 'pillar', 'recycling', 'phone']);
+const CAST_SHADOW = new Set(['tree', 'conifer', 'busStop', 'fuel', 'pillar', 'recycling', 'phone', 'parkedCar']);
+const CAR_PAINT = ['#d8d8d8', '#f2f2f2', '#1d1d1f', '#5a5e63', '#8d939a', '#7a1414', '#1f3a6b', '#2f4f3a', '#b8a888', '#c23b22', '#3d6fa8'].map((c) => new THREE.Color(c));
 const TINTED = new Set(['tree', 'conifer']); // per-instance colour variation
 
 const geometries = new Map();
@@ -156,7 +167,10 @@ export function buildProps(props) {
       q.setFromAxisAngle(up, arr[o + 3]);
       scl.set(arr[o + 4], arr[o + 4] * arr[o + 5], arr[o + 4]);
       mesh.setMatrixAt(i, m.compose(pos, q, scl));
-      if (TINTED.has(type)) {
+      if (type === 'parkedCar') {
+        const h = Math.abs(Math.sin(arr[o] * 12.9898 + arr[o + 2] * 78.233) * 43758.5453) % 1;
+        mesh.setColorAt(i, CAR_PAINT[Math.floor(h * CAR_PAINT.length)]);
+      } else if (TINTED.has(type)) {
         const h = Math.abs(Math.sin(arr[o] * 12.9898 + arr[o + 2] * 78.233));
         mesh.setColorAt(i, tint.setRGB(0.8 + h * 0.3, 0.85 + h * 0.25, 0.75 + (1 - h) * 0.3));
       }
