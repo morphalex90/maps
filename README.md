@@ -31,7 +31,11 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
   footprint, POIs and land use; hipped roofs
 - `src/facades.js` – procedural façade textures
 - `src/meshing.js` – building extrusion, road ribbons, polygon fill (pure, worker-safe)
-- `src/signPlacement.js` / `src/signs.js` – street-name signposts at intersections
+- `src/signPlacement.js` / `src/signs.js` – street-name signposts at intersections, shop name boards on shop fronts
+- `src/streetDetail.js` – road markings (lane/centre/edge lines, oneway arrows, zebra crossings), tram/rail tracks,
+  raised bridge decks with pillars, and placement of lamps, trees and street furniture away from roads and buildings
+- `src/props.js` – low-poly props (lamps, trees, bus/tram stops, metro signs, bins, bollards, traffic lights…),
+  one `InstancedMesh` per type per tile
 - `src/minimap.js`, `src/labels.js`, `src/search.js` (Photon geocoder), `src/car.js`, `src/main.js`
 
 Map data © OpenStreetMap contributors (ODbL), tiles by OpenFreeMap, terrain by AWS Terrain Tiles (Mapzen/Tilezen sources), search by Photon.

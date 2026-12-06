@@ -7,7 +7,8 @@ const T_TOLERANCE = 2; // meters a line may stop short of another and still coun
 
 /**
  * lines: [{ name, width, pts: [[east, north]...] }]
- * Returns [{ e, n, nameA, nameB, dA, dB, wA, wB }] with unit directions dA/dB along each street.
+ * Returns [{ e, n, pe, pn, nameA, nameB, dA, dB, wA, wB }]: crossing point, pole position (corner),
+ * unit directions dA/dB along each street and their widths.
  */
 export function placeSigns(lines) {
   const segs = [];
@@ -59,13 +60,18 @@ export function placeSigns(lines) {
 
         // Wider street gets the top plate.
         const [A, B] = s.line.width >= t.line.width ? [s, t] : [t, s];
+        const dA = unit(A);
+        const dB = unit(B);
+        const [pe, pn] = corner(p, dA, dB, Math.max(A.line.width, B.line.width));
         signs.push({
           e: p[0],
           n: p[1],
+          pe,
+          pn,
           nameA: A.line.name,
           nameB: B.line.name,
-          dA: unit(A),
-          dB: unit(B),
+          dA,
+          dB,
           wA: A.line.width,
           wB: B.line.width,
         });
@@ -73,6 +79,18 @@ export function placeSigns(lines) {
     }
   }
   return signs;
+}
+
+/** Pole position on a corner between the two streets (bisector of their directions). */
+function corner(p, dA, dB, width) {
+  let bx = dA[0] + dB[0];
+  let by = dA[1] + dB[1];
+  let len = Math.hypot(bx, by);
+  if (len < 0.2) [bx, by, len] = [-dA[1], dA[0], 1]; // nearly straight: go sideways
+  const cos = dA[0] * dB[0] + dA[1] * dB[1];
+  const sinHalf = Math.sqrt(Math.max(0, (1 - cos) / 2));
+  const off = Math.min(14, (width / 2 + 1.2) / Math.max(sinHalf, 0.35));
+  return [p[0] + (bx / len) * off, p[1] + (by / len) * off];
 }
 
 function unit(s) {

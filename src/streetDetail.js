@@ -1,0 +1,444 @@
+// Street detail generation (pure, runs in the tile worker): road markings, bridges, rail tracks,
+// street lamps, trees and street furniture. Coordinates are local [east, north] meters.
+import { Color } from 'three';
+import { densify, offsetLine, addRibbon, hash01 } from './meshing.js';
+import { pointInRing } from './geo.js';
+
+export const MARK = {
+  white: new Color('#eeeeea'),
+  rail: new Color('#6d6f73'),
+  ballast: new Color('#857b6e'),
+  sleeper: new Color('#5b4e42'),
+  concrete: new Color('#a9a6a0'),
+};
+
+const MAJOR = new Set(['motorway', 'trunk', 'primary', 'secondary']);
+const NO_MARKINGS = new Set(['service', 'track', 'raceway']);
+const LINE_W = 0.14;
+
+// --- Polyline helpers ------------------------------------------------------------------------
+
+const lerp2 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+
+/** Splits a polyline into dashes of `on` meters separated by `off` meters. */
+export function cutDashes(pts, on, off) {
+  const out = [];
+  let cur = null;
+  let inDash = true;
+  let left = on; // meters left in the current dash or gap
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    let t = 0;
+    while (len - t > 1e-6) {
+      const step = Math.min(len - t, left);
+      if (inDash) {
+        if (!cur) out.push((cur = [lerp2(a, b, t / len)]));
+        cur.push(lerp2(a, b, (t + step) / len));
+      }
+      t += step;
+      left -= step;
+      if (left <= 1e-6) {
+        inDash = !inDash;
+        left = inDash ? on : off;
+        if (!inDash) cur = null;
+      }
+    }
+  }
+  return out;
+}
+
+/** Calls fn(point, unitDir) every `spacing` meters along the polyline, starting at `start`. */
+export function walkAlong(pts, spacing, start, fn) {
+  let next = start;
+  let s = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len < 1e-6) continue;
+    const d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+    while (next <= s + len) {
+      fn(lerp2(a, b, (next - s) / len), d);
+      next += spacing;
+    }
+    s += len;
+  }
+}
+
+function strokeLine(m, pts, offset, width, yAt, color, dash = null) {
+  const center = offset ? offsetLine(pts, offset) : pts;
+  for (const piece of dash ? cutDashes(center, dash[0], dash[1]) : [center]) {
+    if (piece.length >= 2) addRibbon(m, piece, width, yAt, color);
+  }
+}
+
+/** Upward-facing flat triangle(s) from [east, north] points. */
+function flatPoly(m, pts, yAt, color) {
+  for (let i = 1; i < pts.length - 1; i++) {
+    let [a, b, c] = [pts[0], pts[i], pts[i + 1]];
+    if ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0) [b, c] = [c, b];
+    for (const p of [a, b, c]) m.vert(p[0], yAt(p[0], p[1]), p[1], 0, 0, color);
+  }
+}
+
+/** Shape given in road-local (u along, v left) coords, placed at p facing d. */
+function shape(m, p, d, uv, yAt, color) {
+  const pts = uv.map(([u, v]) => [p[0] + d[0] * u - d[1] * v, p[1] + d[1] * u + d[0] * v]);
+  flatPoly(m, pts, yAt, color);
+}
+
+// --- Road markings ---------------------------------------------------------------------------
+
+/**
+ * Lane lines, edge lines and oneway arrows. The lane count isn't in the tiles, so it's estimated
+ * from the drawn road width (≈3.3 m per lane).
+ */
+export function addRoadMarkings(m, pts, { cls, width, oneway }, yAt) {
+  if (width < 5 || NO_MARKINGS.has(cls)) return;
+  const lanes = Math.max(1, Math.round(width / 3.3));
+  const white = MARK.white;
+  if (oneway) {
+    for (let k = 1; k < lanes; k++) strokeLine(m, pts, -width / 2 + (k * width) / lanes, LINE_W, yAt, white, [3, 6]);
+    // Arrows in every lane, every 45 m.
+    walkAlong(pts, 45, 12, (p, d) => {
+      const dir = oneway < 0 ? [-d[0], -d[1]] : d;
+      for (let k = 0; k < lanes; k++) {
+        const off = -width / 2 + ((k + 0.5) * width) / lanes;
+        const c = [p[0] - d[1] * off, p[1] + d[0] * off];
+        shape(m, c, dir, [[-1.6, -0.12], [0.4, -0.12], [0.4, 0.12], [-1.6, 0.12]], yAt, white);
+        shape(m, c, dir, [[0.4, -0.5], [1.6, 0], [0.4, 0.5]], yAt, white);
+      }
+    });
+  } else {
+    if (MAJOR.has(cls)) {
+      strokeLine(m, pts, 0.12, LINE_W, yAt, white); // double solid centre line
+      strokeLine(m, pts, -0.12, LINE_W, yAt, white);
+    } else {
+      strokeLine(m, pts, 0, LINE_W, yAt, white, [3, 5]);
+    }
+    if (lanes >= 4) {
+      strokeLine(m, pts, width / 4, LINE_W, yAt, white, [3, 6]);
+      strokeLine(m, pts, -width / 4, LINE_W, yAt, white, [3, 6]);
+    }
+  }
+  if (width >= 8) {
+    strokeLine(m, pts, width / 2 - 0.35, LINE_W, yAt, white);
+    strokeLine(m, pts, -(width / 2 - 0.35), LINE_W, yAt, white);
+  }
+}
+
+/** Zebra crossing across a road of `width` at p, d = road direction. */
+export function addZebra(m, p, d, width, yAt) {
+  for (let v = -width / 2 + 0.4; v + 0.5 <= width / 2 - 0.3; v += 1) {
+    shape(m, p, d, [[-1.5, v], [1.5, v], [1.5, v + 0.5], [-1.5, v + 0.5]], yAt, MARK.white);
+  }
+}
+
+// --- Rail tracks -----------------------------------------------------------------------------
+
+/** Two rails (+ ballast and sleepers for railways; trams run embedded in the street). */
+export function addTrack(m, pts, yAt, ballast) {
+  const up = (dy) => (e, n) => yAt(e, n) + dy;
+  if (ballast) {
+    addRibbon(m, pts, 3.4, yAt, MARK.ballast);
+    strokeLine(m, pts, 0, 2.6, up(0.03), MARK.sleeper, [0.25, 0.4]);
+  }
+  const railY = up(ballast ? 0.07 : 0.035);
+  strokeLine(m, pts, 0.72, 0.09, railY, MARK.rail);
+  strokeLine(m, pts, -0.72, 0.09, railY, MARK.rail);
+}
+
+// --- Bridges ---------------------------------------------------------------------------------
+
+/**
+ * Deck heights along a bridge. Ends sit on the terrain. Over a valley/river the deck runs straight
+ * between the banks; over flat ground (overpass) it arches up to clear the road below.
+ * Returns { pts, deck, deckAt(e, n) } with pts densified.
+ */
+export function bridgeProfile(line, heightAt, layer, lift) {
+  const pts = densify(line, 6);
+  const s = [0];
+  for (let i = 1; i < pts.length; i++) s.push(s[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const L = s[s.length - 1] || 1;
+  const ground = pts.map(([e, n]) => heightAt(e, n));
+  const hA = ground[0];
+  const hB = ground[ground.length - 1];
+  const straight = (i) => hA + ((hB - hA) * s[i]) / L;
+  let dip = 0;
+  for (let i = 0; i < pts.length; i++) dip = Math.max(dip, straight(i) - ground[i]);
+  const clearance = dip > 3 ? 0.6 : Math.min(5.5 * Math.max(1, layer || 1), L * 0.12);
+  const deck = pts.map((_, i) => Math.max(ground[i] + 0.5, straight(i) + clearance * Math.sin((Math.PI * s[i]) / L)) + lift);
+
+  const deckAt = (e, n) => {
+    let best = Infinity;
+    let y = deck[0];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((e - a[0]) * dx + (n - a[1]) * dy) / len2));
+      const d = (e - a[0] - dx * t) ** 2 + (n - a[1] - dy * t) ** 2;
+      if (d < best) {
+        best = d;
+        y = deck[i] + (deck[i + 1] - deck[i]) * t;
+      }
+    }
+    return y;
+  };
+  return { pts, deck, ground, deckAt };
+}
+
+/** Deck underside + parapets (both sides, double-faced). */
+export function addBridgeStructure(m, profile, width) {
+  const { pts, deckAt } = profile;
+  addRibbon(m, pts, width, (e, n) => deckAt(e, n) - 0.9, MARK.concrete, true);
+  for (const side of [1, -1]) {
+    const edge = offsetLine(pts, (side * width) / 2);
+    for (let i = 0; i < edge.length - 1; i++) {
+      const a = edge[i];
+      const b = edge[i + 1];
+      const ya = deckAt(a[0], a[1]);
+      const yb = deckAt(b[0], b[1]);
+      const quad = [[a, ya - 0.9], [b, yb - 0.9], [b, yb + 0.8], [a, ya - 0.9], [b, yb + 0.8], [a, ya + 0.8]];
+      for (const order of [quad, [...quad].reverse()]) {
+        for (const [p, y] of order) m.vert(p[0], y, p[1], 0, 0, MARK.concrete);
+      }
+    }
+  }
+}
+
+// --- Occupancy: where props may go -----------------------------------------------------------
+
+export class Occupancy {
+  constructor(cell = 20) {
+    this.cell = cell;
+    this.roads = new Map();
+    this.buildings = new Map();
+    this.points = new Map();
+  }
+
+  #cells(x0, y0, x1, y1, fn) {
+    const c = this.cell;
+    for (let x = Math.floor(x0 / c); x <= Math.floor(x1 / c); x++) {
+      for (let y = Math.floor(y0 / c); y <= Math.floor(y1 / c); y++) fn(`${x},${y}`);
+    }
+  }
+
+  #push(map, key, v) {
+    let list = map.get(key);
+    if (!list) map.set(key, (list = []));
+    list.push(v);
+  }
+
+  addRoad(pts, halfW, info = null) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const seg = { a, b, halfW, info };
+      this.#cells(Math.min(a[0], b[0]) - halfW, Math.min(a[1], b[1]) - halfW, Math.max(a[0], b[0]) + halfW, Math.max(a[1], b[1]) + halfW, (k) => this.#push(this.roads, k, seg));
+    }
+  }
+
+  addBuilding(ring) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of ring) {
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+    }
+    const b = { ring, x0, y0, x1, y1 };
+    this.#cells(x0, y0, x1, y1, (k) => this.#push(this.buildings, k, b));
+  }
+
+  addPoint(p, r) {
+    this.#push(this.points, this.#key(p), { p, r });
+  }
+
+  #key(p) {
+    return `${Math.floor(p[0] / this.cell)},${Math.floor(p[1] / this.cell)}`;
+  }
+
+  inBuilding(p) {
+    return (this.buildings.get(this.#key(p)) ?? []).some(
+      (b) => p[0] >= b.x0 && p[0] <= b.x1 && p[1] >= b.y0 && p[1] <= b.y1 && pointInRing(p, b.ring),
+    );
+  }
+
+  /** Nearest road segment: { dist, foot, dir, halfW, info } or null. */
+  nearestRoad(p, maxDist = 30) {
+    let best = null;
+    this.#cells(p[0] - maxDist, p[1] - maxDist, p[0] + maxDist, p[1] + maxDist, (k) => {
+      for (const s of this.roads.get(k) ?? []) {
+        const dx = s.b[0] - s.a[0];
+        const dy = s.b[1] - s.a[1];
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 1e-6) continue;
+        const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / len2));
+        const foot = [s.a[0] + dx * t, s.a[1] + dy * t];
+        const dist = Math.hypot(p[0] - foot[0], p[1] - foot[1]);
+        if (dist <= maxDist && (!best || dist < best.dist)) {
+          const len = Math.sqrt(len2);
+          best = { dist, foot, dir: [dx / len, dy / len], halfW: s.halfW, info: s.info };
+        }
+      }
+    });
+    return best;
+  }
+
+  onRoad(p, margin = 0.3) {
+    let hit = false;
+    this.#cells(p[0] - 1, p[1] - 1, p[0] + 1, p[1] + 1, (k) => {
+      if (hit) return;
+      for (const s of this.roads.get(k) ?? []) {
+        const dx = s.b[0] - s.a[0];
+        const dy = s.b[1] - s.a[1];
+        const len2 = dx * dx + dy * dy || 1;
+        const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / len2));
+        if (Math.hypot(p[0] - s.a[0] - dx * t, p[1] - s.a[1] - dy * t) < s.halfW + margin) {
+          hit = true;
+          return;
+        }
+      }
+    });
+    return hit;
+  }
+
+  nearPoint(p, r) {
+    let hit = false;
+    this.#cells(p[0] - r, p[1] - r, p[0] + r, p[1] + r, (k) => {
+      if (!hit) hit = (this.points.get(k) ?? []).some((q) => Math.hypot(q.p[0] - p[0], q.p[1] - p[1]) < r + q.r);
+    });
+    return hit;
+  }
+
+  free(p, r = 0.5) {
+    return !this.onRoad(p) && !this.inBuilding(p) && !this.nearPoint(p, r);
+  }
+}
+
+// --- Lamps and trees -------------------------------------------------------------------------
+
+const LAMP_ROADS = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway']);
+const AVENUE_ROADS = new Set(['trunk', 'primary', 'secondary', 'tertiary']);
+
+/** Street lamps along car roads (both sides, staggered, on wide roads; one side on small ones). */
+export function placeLamps(roads, occ, addProp, budget) {
+  let count = 0;
+  for (const r of roads) {
+    if (!LAMP_ROADS.has(r.cls) || r.bridge || r.width < 5) continue;
+    const both = r.width >= 9;
+    const spacing = both ? 28 : 34;
+    let side = 1;
+    walkAlong(r.pts, spacing, 8 + hash01(r.seed) * 10, (p, d) => {
+      if (count >= budget) return;
+      const off = r.width / 2 + 0.7;
+      const left = [-d[1], d[0]];
+      const q = [p[0] + left[0] * off * side, p[1] + left[1] * off * side];
+      if (occ.free(q, 2)) {
+        // Lamp arm (local +X) points back over the road.
+        addProp('lamp', q, Math.atan2(-left[1] * side, -left[0] * side));
+        occ.addPoint(q, 0.5);
+        count++;
+      }
+      side = both ? -side : side;
+    });
+  }
+  return count;
+}
+
+/** Tree-lined avenues: some major roads get a tree row on both sides. */
+export function placeAvenueTrees(roads, occ, addProp, budget) {
+  let count = 0;
+  for (const r of roads) {
+    if (!AVENUE_ROADS.has(r.cls) || r.bridge || hash01(r.seed + 11) > 0.55) continue;
+    walkAlong(r.pts, 11, 5, (p, d) => {
+      for (const side of [1, -1]) {
+        if (count >= budget) return;
+        const off = r.width / 2 + 2.2;
+        const q = [p[0] - d[1] * off * side, p[1] + d[0] * off * side];
+        if (occ.free(q, 1.5)) {
+          addProp('tree', q, hash01(q[0] * 3.1 + q[1]) * 6.28, 0.85 + hash01(q[0] + q[1] * 1.7) * 0.4);
+          occ.addPoint(q, 1);
+          count++;
+        }
+      }
+    });
+  }
+  return count;
+}
+
+/** Scatter trees inside parks (sparse) and woods (dense) on a jittered grid. */
+export function placeAreaTrees(poly, kind, occ, addProp, budget) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of poly.outer) {
+    x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+  }
+  const area = (x1 - x0) * (y1 - y0);
+  const spacing = Math.max(kind === 'wood' ? 8 : 15, Math.sqrt(area / 1500)); // cap per polygon
+  let count = 0;
+  for (let x = x0; x < x1 && count < budget; x += spacing) {
+    for (let y = y0; y < y1 && count < budget; y += spacing) {
+      const h = hash01(x * 12.7 + y * 3.3);
+      if (kind === 'park' && h < 0.35) continue; // leave open lawns
+      const q = [x + (hash01(x + y * 7.1) - 0.5) * spacing * 0.8, y + (hash01(x * 5.3 - y) - 0.5) * spacing * 0.8];
+      if (!pointInRing(q, poly.outer) || poly.holes.some((hole) => pointInRing(q, hole))) continue;
+      if (!occ.free(q, 1.5)) continue;
+      const conifer = kind === 'wood' && h > 0.6;
+      addProp(conifer ? 'conifer' : 'tree', q, h * 6.28, 0.8 + hash01(q[0] - q[1]) * 0.6);
+      occ.addPoint(q, 1);
+      count++;
+    }
+  }
+  return count;
+}
+
+// --- Street furniture from POIs -------------------------------------------------------------
+
+/** OpenMapTiles POI (class, subclass) -> prop type. */
+export function furnitureType(cls, subclass) {
+  if (cls === 'bus' && subclass !== 'bus_station') return 'busStop';
+  if (cls === 'railway' && subclass === 'tram_stop') return 'tramStop';
+  if (cls === 'entrance' && subclass === 'subway_entrance') return 'metro';
+  if (cls === 'railway' && subclass === 'subway') return 'metro';
+  return {
+    drinking_water: 'fountain',
+    waste_basket: 'bin',
+    recycling: 'recycling',
+    bollard: 'bollard',
+    lift_gate: 'barrier',
+    parking: 'parkingSign',
+    bicycle_parking: 'bikeRack',
+    telephone: 'phone',
+    fuel: 'fuel',
+  }[cls] ?? null;
+}
+
+const FURNITURE_SIZE = { busStop: 2, tramStop: 1, fuel: 6, recycling: 1.2 };
+
+/**
+ * Places a furniture item at its POI, moved off the carriageway onto the roadside and turned so
+ * its local +X runs along the road and local +Z points away from it.
+ */
+export function placeFurniture(item, occ, addProp) {
+  const { type } = item;
+  let p = item.p;
+  if (type !== 'fuel' && occ.inBuilding(p)) return false;
+  const road = occ.nearestRoad(p, 25);
+  let rot = 0;
+  if (road) {
+    let d = road.dir;
+    // Put the item on the right of d (so +Z faces away from the road).
+    const side = (p[0] - road.foot[0]) * -d[1] + (p[1] - road.foot[1]) * d[0]; // >0: left of d
+    if (side > 0) d = [-d[0], -d[1]];
+    const right = [d[1], -d[0]];
+    const min = road.halfW + (FURNITURE_SIZE[type] ?? 0.6);
+    if (type !== 'fuel' && road.dist < min) p = [road.foot[0] + right[0] * min, road.foot[1] + right[1] * min];
+    rot = Math.atan2(d[1], d[0]);
+  }
+  if (occ.nearPoint(p, 0.4)) return false;
+  addProp(type, p, rot);
+  occ.addPoint(p, FURNITURE_SIZE[type] ?? 0.4);
+  return true;
+}

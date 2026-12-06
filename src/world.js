@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { makeProjection, closestOnSegment } from './geo.js';
 import { SegmentGrid } from './grid.js';
 import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
-import { buildSignMeshes } from './signs.js';
+import { buildSignMeshes, buildShopSigns } from './signs.js';
+import { buildProps } from './props.js';
 import { makeHeightSampler } from './terrain.js';
 import { makeFacadeMaterials } from './facades.js';
 import { cachedFetch } from './cache.js';
@@ -147,7 +148,7 @@ export class World {
       group.add(mesh);
     }
     const layers = [
-      ['areas', false], ['roads', false], ['roofs', true],
+      ['areas', false], ['roads', false], ['markings', false], ['roofs', true],
       ['walls', true], ['shopWalls', true], ['glassWalls', true], ['industrialWalls', true],
     ];
     for (const [name, cast] of layers) {
@@ -166,7 +167,18 @@ export class World {
     }
     const signs = buildSignMeshes(r.signs, heightAt);
     group.add(signs.group);
+    const shopSigns = buildShopSigns(r.shopSigns);
+    group.add(shopSigns.group);
+    const props = buildProps(r.props);
+    group.add(props.group);
     this.scene.add(group);
+
+    // Bridge decks: the car drives on them instead of the terrain below.
+    const bridgeGrid = new SegmentGrid(16);
+    const b = r.bridges;
+    for (let i = 0; i < b.length; i += 7) {
+      bridgeGrid.add(b[i], b[i + 1], b[i + 3], b[i + 4], { ya: b[i + 2], yb: b[i + 5], halfW: b[i + 6] });
+    }
 
     const buildingGrid = new SegmentGrid(16);
     const c = r.collision;
@@ -180,6 +192,9 @@ export class World {
     return {
       group,
       signs,
+      shopSigns,
+      props,
+      bridgeGrid,
       heightAt,
       buildingGrid,
       roadGrid,
@@ -198,6 +213,8 @@ export class World {
     this.scene.remove(c.group);
     for (const m of c.group.children) m.geometry?.dispose();
     c.signs.dispose();
+    c.shopSigns.dispose();
+    c.props.dispose();
     c.minimap?.bitmap.close();
     this.changed();
   }
@@ -218,6 +235,27 @@ export class World {
       if (c.heightAt && e >= b.minE && e <= b.maxE && n >= b.minN && n <= b.maxN) return c.heightAt(e, n);
     }
     return this.lastHeight ?? 0;
+  }
+
+  /**
+   * Surface the car drives on: terrain, or a bridge deck when the car is on (or just below) it.
+   * currentY lets the car pass under bridges instead of popping up onto them.
+   */
+  groundAt(x, z, currentY = Infinity) {
+    let y = this.heightAt(x, z);
+    for (const c of this.chunks.values()) {
+      c.bridgeGrid?.query(x, z, 12, (seg) => {
+        const { ya, yb, halfW } = seg.data;
+        const dx = seg.bx - seg.ax;
+        const dz = seg.bz - seg.az;
+        const len2 = dx * dx + dz * dz;
+        const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - seg.ax) * dx + (z - seg.az) * dz) / len2)) : 0;
+        if (Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t)) > halfW) return;
+        const deck = ya + (yb - ya) * t;
+        if (deck > y && deck <= currentY + 1.2) y = deck;
+      });
+    }
+    return y;
   }
 
   /** Collision query across loaded tiles (same interface as SegmentGrid). */
@@ -271,6 +309,7 @@ function makeMaterials() {
     terrain: new THREE.MeshStandardMaterial({ color: '#9a9a8a', roughness: 1, side: THREE.DoubleSide }),
     areas: flat(-1),
     roads: flat(-2),
+    markings: flat(-3),
     ...makeFacadeMaterials(),
     roofs: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide }),
   };

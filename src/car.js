@@ -80,18 +80,19 @@ export class Car {
     this.sync();
   }
 
-  /** Sit on the terrain: height from 4 probes around the car, pitch/roll from their differences. */
+  /** Sit on the terrain or a bridge deck: height from 4 probes around the car, pitch/roll from their differences. */
   followGround(world) {
-    if (!world.heightAt) return;
+    if (!world.groundAt) return;
     const p = this.position;
+    const cur = p.y - ROAD_LIFT; // lets the car drive under bridges without popping onto the deck
     const fx = Math.sin(this.heading);
     const fz = Math.cos(this.heading);
     const lx = fz; // car's left = local +X rotated by heading
     const lz = -fx;
-    const hf = world.heightAt(p.x + fx * 1.6, p.z + fz * 1.6);
-    const hb = world.heightAt(p.x - fx * 1.6, p.z - fz * 1.6);
-    const hl = world.heightAt(p.x + lx * 0.9, p.z + lz * 0.9);
-    const hr = world.heightAt(p.x - lx * 0.9, p.z - lz * 0.9);
+    const hf = world.groundAt(p.x + fx * 1.6, p.z + fz * 1.6, cur);
+    const hb = world.groundAt(p.x - fx * 1.6, p.z - fz * 1.6, cur);
+    const hl = world.groundAt(p.x + lx * 0.9, p.z + lz * 0.9, cur);
+    const hr = world.groundAt(p.x - lx * 0.9, p.z - lz * 0.9, cur);
     p.y = (hf + hb + hl + hr) / 4 + ROAD_LIFT;
     this.pitch = Math.atan2(hf - hb, 3.2);
     this.roll = Math.atan2(hl - hr, 1.8);

@@ -3,12 +3,16 @@
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import { Color } from 'three';
-import { makeProjection, signedArea } from './geo.js';
+import { makeProjection, signedArea, pointInRing } from './geo.js';
 import { tileToLonLat, tileBounds } from './tilemath.js';
-import { Mesher, addWalls, addRibbon, fillPolygon, COLORS, hash01 } from './meshing.js';
+import { Mesher, addWalls, addRibbon, fillPolygon, densify, COLORS, hash01 } from './meshing.js';
 import { PALETTES, POI_KIND, INDUSTRIAL_LANDUSE, COMMERCIAL_LANDUSE, classify, orientedBox, addHipRoof, pick } from './buildingStyle.js';
 import { placeSigns } from './signPlacement.js';
 import { fetchHeightmap, makeHeightSampler, buildTerrainMesh } from './terrain.js';
+import {
+  Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure,
+  placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture,
+} from './streetDetail.js';
 
 // OpenMapTiles transportation class -> road width (m). Missing = not drawn.
 const ROAD_WIDTH = {
@@ -20,6 +24,13 @@ const NO_SPAWN = new Set(['service', 'track', 'raceway']);
 const LABEL_SPACING = 150;
 const SHOP_FLOOR_H = 4.2; // ground-floor shop band height
 const POI_CELL = 25;
+// Per-tile budgets keep dense city tiles fast.
+const MAX_LAMPS = 6000;
+const MAX_TREES = 9000;
+const MAX_CROSSINGS = 800;
+const MAX_SHOP_SIGNS = 1500;
+// Furniture that blocks the car: half-extents along / across the road.
+const FURNITURE_COLLISION = { busStop: [1.7, 0.9], bollard: [0.15, 0.15], phone: [0.5, 0.5], recycling: [1.8, 0.6] };
 
 // Height above the terrain for draped layers (meters), stacked so they don't z-fight.
 const LIFT = { water: 0.08, park: 0.1, wood: 0.1, plaza: 0.14, foot: 0.18, road: 0.22 };
@@ -49,12 +60,32 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const industrialWalls = new Mesher();
   const roofs = new Mesher();
   const roads = new Mesher();
+  const markings = new Mesher();
   const areas = new Mesher();
   const collision = [];
+  const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth
   const map = { buildings: [], roads: [], areas: [] }; // minimap primitives
   const named = []; // { name, width, foot, pts }
+  const occ = new Occupancy();
+  const props = {};
+  const shopSigns = [];
   let spawn = null;
   let buildings = 0;
+
+  const addProp = (type, p, rot = 0, scale = 1, scaleY = 1, y = heightAt(p[0], p[1])) => {
+    (props[type] ??= []).push(p[0], y, -p[1], rot, scale, scaleY);
+  };
+  /** Collision square/box (world segments) around a prop. */
+  const addBox = (p, rot, hx, hz) => {
+    const c = Math.cos(rot);
+    const sn = Math.sin(rot);
+    const pts = [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]].map(([u, v]) => [p[0] + c * u + sn * v, p[1] + sn * u - c * v]);
+    for (let i = 0; i < 4; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % 4];
+      collision.push(a[0], -a[1], b[0], -b[1]);
+    }
+  };
 
   const layer = (name) => tile?.layers[name];
   const each = (name, fn) => {
@@ -65,37 +96,84 @@ async function buildTile({ z, x, y, buffer, origin }) {
   };
 
   // --- Areas: water, green, pedestrian squares -------------------------------------------
+  const treeAreas = [];
   const addArea = (f, E, toLocal, kind) => {
     for (const poly of polygons(f, E, toLocal)) {
       fillPolygon(areas, poly, lifted(LIFT[kind]), COLORS[kind], AREA_MAX_EDGE);
       map.areas.push({ poly, kind });
+      if (kind === 'wood' || kind === 'park') treeAreas.push({ poly, kind });
     }
   };
   each('landcover', (f, E, toLocal) => {
-    const cls = f.properties.class;
-    if (cls === 'grass' || cls === 'farmland') addArea(f, E, toLocal, 'park');
-    else if (cls === 'wood') addArea(f, E, toLocal, 'wood');
+    const { class: cls, subclass } = f.properties;
+    if (cls === 'wood') addArea(f, E, toLocal, 'wood');
+    else if (cls === 'grass' || cls === 'farmland') {
+      // Only parks/gardens get trees; plain lawns, meadows and fields stay open.
+      const before = treeAreas.length;
+      addArea(f, E, toLocal, 'park');
+      if (subclass !== 'park' && subclass !== 'garden') treeAreas.length = before;
+    }
   });
   each('water', (f, E, toLocal) => {
     if (f.properties.class !== 'swimming_pool') addArea(f, E, toLocal, 'water');
   });
 
-  // --- Roads ---------------------------------------------------------------------------
+  // --- Roads, rails, bridges -----------------------------------------------------------------
+  const carRoads = []; // { pts, width, cls, oneway, bridge, seed }
+  const footways = [];
   each('transportation', (f, E, toLocal) => {
-    const { class: cls, subclass, brunnel, ramp } = f.properties;
+    const { class: cls, subclass, brunnel, ramp, oneway, layer: lyr } = f.properties;
     if (brunnel === 'tunnel') return;
     if (f.type === 3) {
       if (cls === 'path' && subclass === 'pedestrian') addArea(f, E, toLocal, 'plaza');
       return;
     }
+    const bridge = brunnel === 'bridge';
+    const rail = cls === 'rail' || (cls === 'transit' && subclass !== 'subway');
     const foot = cls === 'path';
-    let width = foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
+    let width = rail ? 3.4 : foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
     if (!width) return;
     if (ramp) width *= 0.7;
-    for (const pts of lines(f, E, toLocal)) {
-      addRibbon(roads, pts, width, lifted(foot ? LIFT.foot : LIFT.road), foot ? COLORS.foot : COLORS.road);
-      map.roads.push({ pts, width, foot });
-      if (!foot && !NO_SPAWN.has(cls)) {
+    const lift = rail ? (subclass === 'tram' ? LIFT.road : LIFT.foot) : foot ? LIFT.foot : LIFT.road;
+
+    for (const raw of lines(f, E, toLocal)) {
+      const pts = densify(raw, 6);
+      const profile = bridge ? bridgeProfile(pts, heightAt, lyr, lift) : null;
+      const yAt = profile ? profile.deckAt : lifted(lift);
+
+      if (rail) {
+        addTrack(roads, pts, yAt, subclass !== 'tram'); // trams run embedded in the street
+      } else {
+        addRibbon(roads, pts, width, yAt, foot ? COLORS.foot : COLORS.road);
+        map.roads.push({ pts, width, foot });
+        if (!foot) {
+          const seed = Math.round(pts[0][0] * 3 + pts[0][1] * 5);
+          carRoads.push({ pts, width, cls, oneway: oneway ?? 0, bridge, seed });
+          addRoadMarkings(markings, pts, { cls, width, oneway }, (e, n) => yAt(e, n) + 0.025);
+        } else if (subclass === 'footway' || subclass === 'cycleway') {
+          footways.push(pts);
+        }
+      }
+      if (profile) {
+        addBridgeStructure(roads, profile, width);
+        const { deck, ground } = profile;
+        let since = 10;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const [ax, an] = pts[i];
+          const [bx, bn] = pts[i + 1];
+          bridges.push(ax, -an, deck[i] - lift, bx, -bn, deck[i + 1] - lift, width / 2);
+          since += Math.hypot(bx - ax, bn - an);
+          const clear = deck[i] - ground[i];
+          if (since >= 22 && clear > 3 && i > 1 && i < pts.length - 3) {
+            addProp('pillar', pts[i], Math.atan2(bn - an, bx - ax), 1, clear - 0.9, ground[i]);
+            since = 0;
+          }
+        }
+      }
+      // Props stay off every road/rail/path surface (bridges don't block the ground below).
+      if (!bridge) occ.addRoad(pts, width / 2, foot ? null : { width, bridge });
+
+      if (!foot && !rail && !bridge && !NO_SPAWN.has(cls)) {
         for (const p of pts) {
           const d = Math.hypot(p[0], p[1]);
           if (!spawn || d < spawn.d) spawn = { x: p[0], z: -p[1], d };
@@ -105,34 +183,42 @@ async function buildTile({ z, x, y, buffer, origin }) {
   });
 
   // --- Buildings -------------------------------------------------------------------------
-  // POIs bucketed on a grid, so each building can find the ones inside its footprint.
+  // POIs: building hints on a grid (kinds + shop names), and street furniture.
   const poiGrid = new Map();
+  const furniture = [];
   each('poi', (f, E, toLocal) => {
     if (f.type !== 1) return;
-    const { class: cls, subclass } = f.properties;
+    const { class: cls, subclass, name } = f.properties;
     const kind = Object.keys(POI_KIND).find((k) => POI_KIND[k].has(cls));
-    if (!kind || subclass === 'viewpoint') return;
+    const furn = furnitureType(cls, subclass);
     for (const pt of f.loadGeometry().flat()) {
+      // Tiles repeat their neighbours' POIs in a wide buffer: keep only our own, or they'd float
+      // (terrain sampled past the edge) and miss the roads they should be moved off.
+      if (pt.x < 0 || pt.y < 0 || pt.x > E || pt.y > E) continue;
       const p = toLocal(pt);
+      if (furn) furniture.push({ type: furn, p });
+      if (!kind || subclass === 'viewpoint') continue;
       const key = `${Math.floor(p[0] / POI_CELL)},${Math.floor(p[1] / POI_CELL)}`;
       if (!poiGrid.has(key)) poiGrid.set(key, []);
-      poiGrid.get(key).push({ p, kind });
+      poiGrid.get(key).push({ p, kind, name: kind === 'shop' ? name : null });
     }
   });
-  const poisIn = (outer) => {
-    const kinds = new Set();
+  /** POIs inside a footprint. */
+  const poisInside = (outer) => {
+    const found = [];
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (const [e, n] of outer) {
       x0 = Math.min(x0, e); x1 = Math.max(x1, e); y0 = Math.min(y0, n); y1 = Math.max(y1, n);
     }
     for (let cx = Math.floor(x0 / POI_CELL); cx <= Math.floor(x1 / POI_CELL); cx++) {
       for (let cy = Math.floor(y0 / POI_CELL); cy <= Math.floor(y1 / POI_CELL); cy++) {
-        for (const { p, kind } of poiGrid.get(`${cx},${cy}`) ?? []) {
-          if (!kinds.has(kind) && p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 && pointInRing(p, outer)) kinds.add(kind);
+        for (const poi of poiGrid.get(`${cx},${cy}`) ?? []) {
+          const { p } = poi;
+          if (p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 && pointInRing(p, outer)) found.push(poi);
         }
       }
     }
-    return kinds;
+    return found;
   };
 
   // Industrial / commercial land-use zones, tested against building centroids.
@@ -142,14 +228,16 @@ async function buildTile({ z, x, y, buffer, origin }) {
     const kind = INDUSTRIAL_LANDUSE.has(cls) ? 'industrial' : COMMERCIAL_LANDUSE.has(cls) ? 'commercial' : null;
     if (kind) for (const poly of polygons(f, E, toLocal)) zones.push({ outer: poly.outer, kind });
   });
-  const zoneAt = (pt) => zones.find((z) => pointInRing(pt, z.outer))?.kind ?? null;
+  const zoneAt = (pt) => zones.find((zn) => pointInRing(pt, zn.outer))?.kind ?? null;
 
   // Outlines of multi-part buildings (hidden; drawn via their parts) that are landmarks:
   // their parts inherit the landmark look even when the POI isn't inside that specific part.
   const landmarkOutlines = [];
   each('building', (f, E, toLocal) => {
     if (!f.properties.hide_3d) return;
-    for (const poly of polygons(f, E, toLocal)) if (poisIn(poly.outer).has('landmark')) landmarkOutlines.push(poly.outer);
+    for (const poly of polygons(f, E, toLocal)) {
+      if (poisInside(poly.outer).some((q) => q.kind === 'landmark')) landmarkOutlines.push(poly.outer);
+    }
   });
 
   each('building', (f, E, toLocal) => {
@@ -159,7 +247,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
     const tagged = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(p.colour ?? '') ? new Color(p.colour) : null;
     for (const poly of polygons(f, E, toLocal)) {
       const seed = Math.round(poly.outer[0][0] * 7 + poly.outer[0][1] * 13);
-      const area = Math.abs(signedArea(poly.outer)) - poly.holes.reduce((s, r) => s + Math.abs(signedArea(r)), 0);
+      const area = Math.abs(signedArea(poly.outer)) - poly.holes.reduce((sum, r) => sum + Math.abs(signedArea(r)), 0);
       let h = p.render_height ?? 5;
       // OpenMapTiles uses exactly 5 m when OSM has no height/levels: guess from the footprint size.
       if (h === 5 && min === 0) h = guessHeight(area, seed);
@@ -169,7 +257,8 @@ async function buildTile({ z, x, y, buffer, origin }) {
       const centroid = [cx / poly.outer.length, cy / poly.outer.length];
       const box = !poly.holes.length && poly.outer.length <= 10 && area <= 320 ? orientedBox(poly.outer) : null;
       const rect = box && area / (4 * box.hu * box.hv) > 0.85 ? box : null;
-      const pois = poisIn(poly.outer);
+      const inside = poisInside(poly.outer);
+      const pois = new Set(inside.map((q) => q.kind));
       if (area < 20 || landmarkOutlines.some((o) => pointInRing(centroid, o))) pois.add('landmark'); // columns, kiosks, landmark parts
       const style = classify({ h, min, area, pois, landuse: zoneAt(centroid), rect, seed });
 
@@ -196,6 +285,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         const split = bottom + SHOP_FLOOR_H;
         addWalls(shopWalls, rings, bottom, split, wall, { uSpacing: 6, floorH: SHOP_FLOOR_H });
         addWalls(walls, rings, split, top, wall, { floorH: floors(split, top, 3.3), vOrigin: split });
+        addShopSigns(poly.outer, inside, bottom);
       } else {
         addWalls(walls, rings, bottom, top, tagged ?? pick(PALETTES.plaster, seed + 1), { floorH: floors(bottom, top, 3.1) });
       }
@@ -209,6 +299,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
 
       map.buildings.push(poly.outer);
       if (min < 2) {
+        occ.addBuilding(poly.outer);
         for (const ring of rings) {
           for (let i = 0; i < ring.length; i++) {
             const a = ring[i];
@@ -220,6 +311,35 @@ async function buildTile({ z, x, y, buffer, origin }) {
       buildings++;
     }
   });
+
+  /** Name boards on the façade nearest to each named shop inside the building. */
+  function addShopSigns(outer, inside, bottom) {
+    const placed = [];
+    for (const { p, kind, name } of inside) {
+      if (kind !== 'shop' || !name || shopSigns.length >= MAX_SHOP_SIGNS) continue;
+      let best = null;
+      for (let i = 0; i < outer.length; i++) {
+        const a = outer[i];
+        const b = outer[(i + 1) % outer.length];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const len = Math.hypot(dx, dy);
+        if (len < 2.5) continue;
+        const t = Math.max(0.15, Math.min(0.85, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (len * len)));
+        const q = [a[0] + dx * t, a[1] + dy * t];
+        const d = Math.hypot(p[0] - q[0], p[1] - q[1]);
+        if (!best || d < best.d) best = { d, q, dir: [dx / len, dy / len] };
+      }
+      if (!best) continue;
+      // Outward normal of a CCW ring edge is to its right.
+      const out = [best.dir[1], -best.dir[0]];
+      const e = best.q[0] + out[0] * 0.08;
+      const n = best.q[1] + out[1] * 0.08;
+      if (placed.some((s) => Math.hypot(s[0] - e, s[1] - n) < 4)) continue;
+      placed.push([e, n]);
+      shopSigns.push({ e, n, y: bottom + SHOP_FLOOR_H - 0.55, dir: best.dir, name: name.slice(0, 40) });
+    }
+  }
 
   // --- Street names: HUD lookup, floating labels, signposts --------------------------------
   const nameList = [];
@@ -243,6 +363,50 @@ async function buildTile({ z, x, y, buffer, origin }) {
       if (!foot || subclass === 'pedestrian') named.push({ name, width, pts });
     }
   });
+  const signs = placeSigns(named);
+  for (const s of signs) occ.addPoint([s.pe, s.pn], 0.5);
+
+  // --- Street detail ---------------------------------------------------------------------------
+  // Traffic lights where two major streets cross: on the corner opposite the street-name sign.
+  for (const s of signs) {
+    if (s.wA < 8 || s.wB < 8) continue;
+    const q = [2 * s.e - s.pe, 2 * s.n - s.pn];
+    if (occ.inBuilding(q)) continue;
+    addProp('trafficLight', q, Math.atan2(s.dA[1], s.dA[0]));
+    addProp('trafficLight', [s.pe + s.dA[0] * 1.2, s.pn + s.dA[1] * 1.2], Math.atan2(s.dB[1], s.dB[0]));
+  }
+
+  // Zebra crossings where footways cross car roads.
+  const crossings = [];
+  for (const fw of footways) {
+    for (let i = 0; i < fw.length - 1 && crossings.length < MAX_CROSSINGS; i++) {
+      const mid = [(fw[i][0] + fw[i + 1][0]) / 2, (fw[i][1] + fw[i + 1][1]) / 2];
+      const road = occ.nearestRoad(mid, 12);
+      if (!road?.info || road.info.bridge || road.dist > road.halfW) continue; // footway segment must lie on a car road
+      if (crossings.some((c) => Math.hypot(c[0] - road.foot[0], c[1] - road.foot[1]) < 10)) continue;
+      crossings.push(road.foot);
+      addZebra(markings, road.foot, road.dir, road.info.width, lifted(LIFT.road + 0.03));
+    }
+  }
+
+  // Street furniture from real POIs first (they claim their spot), then generated lamps and trees.
+  for (const item of furniture) {
+    if (!placeFurniture(item, occ, addProp)) continue;
+    const box = FURNITURE_COLLISION[item.type];
+    if (box) {
+      const arr = props[item.type];
+      const o = arr.length - 6;
+      addBox([arr[o], -arr[o + 2]], arr[o + 3], box[0], box[1]);
+    }
+  }
+  placeLamps(carRoads, occ, addProp, MAX_LAMPS);
+  placeAvenueTrees(carRoads, occ, addProp, MAX_TREES / 3);
+  let trees = props.tree ? props.tree.length / 6 : 0;
+  for (const { poly, kind } of treeAreas) trees += placeAreaTrees(poly, kind, occ, addProp, Math.max(0, MAX_TREES - trees));
+  for (const type of ['tree', 'conifer']) {
+    const arr = props[type] ?? [];
+    for (let o = 0; o < arr.length; o += 6) addBox([arr[o], -arr[o + 2]], 0, 0.3, 0.3);
+  }
 
   return finish();
 
@@ -254,15 +418,19 @@ async function buildTile({ z, x, y, buffer, origin }) {
       industrialWalls: industrialWalls.finish(),
       roofs: roofs.finish(),
       roads: roads.finish(),
+      markings: markings.finish(),
       areas: areas.finish(),
     };
     const collisionArr = new Float32Array(collision);
+    const bridgeArr = new Float32Array(bridges);
     const nameSegArr = new Float32Array(nameSegs);
     const nameIdxArr = new Uint32Array(nameIdx);
+    const propArrs = Object.fromEntries(Object.entries(props).map(([k, v]) => [k, new Float32Array(v)]));
     const minimap = drawMinimap(map, bounds);
 
-    const transfer = [collisionArr.buffer, nameSegArr.buffer, nameIdxArr.buffer];
+    const transfer = [collisionArr.buffer, bridgeArr.buffer, nameSegArr.buffer, nameIdxArr.buffer];
     for (const m of Object.values(meshes)) transfer.push(m.pos.buffer, m.normal.buffer, m.uv.buffer, m.col.buffer);
+    for (const a of Object.values(propArrs)) transfer.push(a.buffer);
     if (terrain) transfer.push(terrain.pos.buffer, terrain.normal.buffer, terrain.index.buffer);
     if (heightmap) transfer.push(heightmap.buffer);
     if (minimap) transfer.push(minimap.bitmap);
@@ -275,12 +443,15 @@ async function buildTile({ z, x, y, buffer, origin }) {
         terrain,
         heightmap,
         collision: collisionArr,
+        bridges: bridgeArr,
+        props: propArrs,
+        shopSigns,
         names: { segs: nameSegArr, idx: nameIdxArr, list: nameList },
         labels: dedupeLabels(labelCandidates),
-        signs: placeSigns(named),
+        signs,
         spawn,
         minimap,
-        stats: { buildings },
+        stats: { buildings, props: Object.fromEntries(Object.entries(propArrs).map(([k, v]) => [k, v.length / 6])) },
       },
     };
   }
@@ -324,16 +495,6 @@ function lines(f, E, toLocal) {
 function guessHeight(area, seed) {
   const [lo, hi] = area < 150 ? [3.5, 7] : area < 400 ? [6, 10] : area < 1500 ? [9, 16] : [10, 20];
   return lo + hash01(seed) * (hi - lo);
-}
-
-function pointInRing([x, y], ring) {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [xi, yi] = ring[i];
-    const [xj, yj] = ring[j];
-    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
 }
 
 function cleanRing(ring) {

@@ -133,14 +133,10 @@ export function addWalls(m, rings, bottom, top, color, { uSpacing = 4, floorH = 
   }
 }
 
-/** Road strip along a polyline with mitered joints, draped on yAt(east, north). */
-export function addRibbon(m, line, width, yAt, color) {
-  const pts = densify(line, 6);
+/** Polyline shifted sideways by d meters (positive = left of travel), with mitered joints. */
+export function offsetLine(pts, d) {
   const n = pts.length;
-  if (n < 2) return;
-  const half = width / 2;
-  const L = [];
-  const R = [];
+  const out = [];
   const dir = (a, b) => {
     const dx = b[0] - a[0];
     const dy = b[1] - a[1];
@@ -150,21 +146,26 @@ export function addRibbon(m, line, width, yAt, color) {
   for (let i = 0; i < n; i++) {
     const prev = i > 0 ? dir(pts[i - 1], pts[i]) : null;
     const next = i < n - 1 ? dir(pts[i], pts[i + 1]) : null;
-    let d = prev && next ? [prev[0] + next[0], prev[1] + next[1]] : prev || next;
-    const len = Math.hypot(d[0], d[1]);
-    d = len > 1e-6 ? [d[0] / len, d[1] / len] : prev || next;
-    let scale = 1;
-    if (prev && next) scale = 1 / Math.max(0.35, d[0] * prev[0] + d[1] * prev[1]);
-    const px = -d[1] * half * scale;
-    const py = d[0] * half * scale;
-    const p = pts[i];
-    L.push([p[0] + px, p[1] + py]);
-    R.push([p[0] - px, p[1] - py]);
+    let t = prev && next ? [prev[0] + next[0], prev[1] + next[1]] : prev || next;
+    const len = Math.hypot(t[0], t[1]);
+    t = len > 1e-6 ? [t[0] / len, t[1] / len] : prev || next;
+    const scale = prev && next ? 1 / Math.max(0.35, t[0] * prev[0] + t[1] * prev[1]) : 1;
+    out.push([pts[i][0] - t[1] * d * scale, pts[i][1] + t[0] * d * scale]);
   }
-  for (let i = 0; i < n - 1; i++) {
-    for (const p of [L[i], R[i], R[i + 1], L[i], R[i + 1], L[i + 1]]) {
-      m.vert(p[0], yAt(p[0], p[1]), p[1], 0, 0, color);
-    }
+  return out;
+}
+
+/** Strip along a polyline, draped on yAt(east, north). flip = facing down (bridge undersides). */
+export function addRibbon(m, line, width, yAt, color, flip = false) {
+  const pts = densify(line, 6);
+  if (pts.length < 2) return;
+  const L = offsetLine(pts, width / 2);
+  const R = offsetLine(pts, -width / 2);
+  for (let i = 0; i < pts.length - 1; i++) {
+    const quad = flip
+      ? [L[i], R[i + 1], R[i], L[i], L[i + 1], R[i + 1]]
+      : [L[i], R[i], R[i + 1], L[i], R[i + 1], L[i + 1]];
+    for (const p of quad) m.vert(p[0], yAt(p[0], p[1]), p[1], 0, 0, color);
   }
 }
 
