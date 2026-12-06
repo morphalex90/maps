@@ -184,6 +184,8 @@ function updateHud(world, car) {
   const { lat, lon } = world.proj.unproject(x, -z);
   $('speed').textContent = `${Math.round(Math.abs(car.speed) * 3.6)} km/h`;
   $('street').textContent = world.nearestStreet(x, z) ?? '';
+  // Car height above sea level (terrain or bridge deck under the wheels).
+  $('altitude').textContent = `${Math.round(car.position.y - 0.22)} m a.s.l.`;
   $('coords').textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
 }
 
