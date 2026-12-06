@@ -651,9 +651,17 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
   const { N, stations } = R34_BODY;
   const ring = 2 * (N + 1);
   const pos = [];
+  // Door shut lines pressed in as 6 mm grooves (stations are 5 mm apart there): front edge leaning
+  // back from z 0.603 at the sill to 0.553 under the window, rear edge at z -0.747.
+  const groove = (x, y, z) => {
+    if (x < 0.6 || y < 0.28 || y > 0.94) return x;
+    const d = Math.min(Math.abs(z - (0.603 - ((y - 0.27) / 0.67) * 0.05)), Math.abs(z + 0.747));
+    return x - 0.006 * Math.max(0, 1 - d / 0.0075);
+  };
   for (const st of stations) {
-    for (let i = 0; i <= N; i++) pos.push(st.x[i] / 1000, st.y[i] / 1000, st.z);
-    for (let i = N; i >= 0; i--) pos.push(-st.x[i] / 1000, st.y[i] / 1000, st.z);
+    const xs = st.x.map((x, i) => groove(x / 1000, st.y[i] / 1000, st.z));
+    for (let i = 0; i <= N; i++) pos.push(xs[i], st.y[i] / 1000, st.z);
+    for (let i = N; i >= 0; i--) pos.push(-xs[i], st.y[i] / 1000, st.z);
   }
   const idx = [];
   for (let s = 0; s < stations.length - 1; s++) {
@@ -681,8 +689,32 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
   // mergeVertices joins the duplicated centre-line points; averaging the normals over neighbours
   // hides the shading streaks where the stations slice steep faces (bumper) at a shallow angle.
   // The lower nose and tail (bumper faces, sliced almost edge-on) also get their positions relaxed.
-  const lowEnds = (x, y, z) => y < 0.36 && (z > 1.95 || z < -2.05);
-  const shell = new THREE.Mesh(relax(mergeVertices(geo, 1e-4), 10, 2, lowEnds), M.paint);
+  // So do the flanks under the side windows, where the reference has no glass and the sections pick
+  // up noise from the cabin.
+  const lowEnds = (x, y, z) => (y < 0.36 && (z > 1.95 || z < -2.05)) || (y > 0.97 && y < 1.27 && z < 0.5 && z > -1.15);
+  const body = relax(mergeVertices(geo, 1e-4), 20, 2, lowEnds);
+  // The sections close over each wheel with a flat ceiling on the arch circle (radius wheelR + 0.05
+  // round the hub): colour it black so the arch reads as a dark well, not body paint.
+  const bp = body.attributes.position;
+  const col = new Float32Array(bp.count * 3);
+  const paintCol = M.paint.color;
+  for (let i = 0; i < bp.count; i++) {
+    const y = bp.getY(i);
+    const z = bp.getZ(i);
+    let well = false;
+    for (const az of [F, -Rr]) {
+      const dz = z - az;
+      const ra = wheelR + 0.05;
+      if (Math.abs(dz) < ra && Math.abs(y - (wheelR + Math.sqrt(ra * ra - dz * dz))) < 0.004) well = true;
+    }
+    const c = well ? [0.02, 0.02, 0.02] : [1, 1, 1];
+    col.set(c, 3 * i);
+  }
+  body.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const shellMat = M.paint.clone();
+  shellMat.vertexColors = true;
+  shellMat.color = paintCol.clone();
+  const shell = new THREE.Mesh(body, shellMat);
   group.add(shell);
   shell.updateMatrixWorld(true);
 
@@ -952,6 +984,28 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
     group.add(mirror);
   }
 
-  wells(group, M, 1.7, F, Rr, wheelR + 0.05, wheelR);
+  // Wheel arch liners: a black half-tube over each wheel inside the arch, closed by an inner wall.
+  const linerMat = new THREE.MeshStandardMaterial({ color: '#0b0b0c', roughness: 0.9, side: THREE.DoubleSide });
+  const r = wheelR + 0.04;
+  const arc = Array.from({ length: 25 }, (_, i) => -0.12 + ((Math.PI + 0.24) * i) / 24);
+  for (const zc of [F, -Rr]) {
+    for (const s of [-1, 1]) {
+      const v = [];
+      const xin = zc === F ? 0.5 : 0.58; // front: clear of the tyre at full lock
+      const P = (a, x) => [x, wheelR + r * Math.sin(a), zc + r * Math.cos(a)];
+      for (let i = 0; i < arc.length - 1; i++) {
+        const q = [P(arc[i], s * xin), P(arc[i + 1], s * xin), P(arc[i], s * 0.92), P(arc[i + 1], s * 0.92)];
+        v.push(...q[0], ...q[1], ...q[2], ...q[1], ...q[3], ...q[2]);
+      }
+      const tube = new THREE.BufferGeometry();
+      tube.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+      tube.computeVertexNormals();
+      const wall = new THREE.Shape(arc.map((a) => new THREE.Vector2(r * Math.cos(a), r * Math.sin(a))));
+      const wallMesh = new THREE.Mesh(new THREE.ShapeGeometry(wall), linerMat);
+      wallMesh.rotation.y = Math.PI / 2;
+      wallMesh.position.set(s * xin, wheelR, zc);
+      group.add(new THREE.Mesh(tube, linerMat), wallMesh);
+    }
+  }
   return { group: finishGroup(group), brakeLightMat: M.brake, pipes, rimColor: '#80848c' };
 }
