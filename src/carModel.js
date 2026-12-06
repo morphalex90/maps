@@ -647,6 +647,19 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
     g.lookAt(g.position.clone().add(h.n));
     return g;
   };
+  /** Flat panel w wide centred at (x, y), facing straight forward (dir 1) or back (-1), placed at the
+   *  outermost body point across its width so neither end sinks into a curved or ridged face. */
+  const faceOn = (x, y, w, dir, out = 0.006) => {
+    let z = null;
+    for (let k = -2; k <= 2; k++) {
+      const h = hit(x + (k * w) / 4, y, 0, [0, 0, -dir]);
+      if (h && (z === null || h.p.z * dir > z * dir)) z = h.p.z;
+    }
+    const g = new THREE.Group();
+    g.position.set(x, y, (z ?? 0) + dir * out);
+    if (dir < 0) g.rotation.y = Math.PI;
+    return g;
+  };
   /** Group stuck onto the flank (side s) at (z, y); local +z = out. */
   const onSide = (s, z, y, out = 0.004) => {
     const h = hit(0, y, z, [-s, 0, 0]);
@@ -781,30 +794,29 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
       group.add(unit);
     }
     // Fog lamp slot, lower side intake, lip slot, side markers.
-    const fog = onNose(s * 0.615, 0.473, 1, 0.006);
-    fog.add(box(0.12, 0.05, 0.01, M.black, 0, 0, 0), box(0.105, 0.038, 0.01, fogMat, 0, 0, 0.006));
-    group.add(fog);
-    const side = onNose(s * 0.535, 0.34, 1, 0.006);
-    side.add(poly([[-0.135, 0.04], [0.135, 0.04], [0.13, -0.04], [-0.135, -0.04]], blackS));
-    group.add(side);
-    const slot = onNose(s * 0.55, 0.21, 1, 0.006);
-    slot.add(box(0.26, 0.018, 0.01, M.black, 0, 0, 0));
-    group.add(slot);
+    // Corner pieces follow the rounded bumper: outlines projected onto it from the front.
+    const fromFront = (x, y) => hit(x, y, 0, [0, 0, -1]);
+    const rect = (x, y, w, h) => [[x - w / 2, y - h / 2], [x + w / 2, y - h / 2], [x + w / 2, y + h / 2], [x - w / 2, y + h / 2]];
+    group.add(drapeShape(rect(s * 0.615, 0.473, 0.12, 0.05), fromFront, 0.004, blackS, 3));
+    group.add(drapeShape(rect(s * 0.615, 0.473, 0.105, 0.038), fromFront, 0.008, fogMat, 3));
+    group.add(drapeShape(rect(s * 0.56, 0.36, 0.2, 0.07), fromFront, 0.004, blackS, 3));
+    group.add(drapeShape(rect(s * 0.55, 0.21, 0.26, 0.018), fromFront, 0.004, blackS, 3));
     for (const [z, y] of [[0.73, 0.71], [0.68, 0.44]]) {
       const mk = onSide(s, z, y, 0.004);
       mk.add(box(0.06, 0.028, 0.008, M.amber, 0, 0, 0));
       group.add(mk);
     }
   }
-  const grille = onNose(0, 0.61, 1, 0.008);
-  grille.add(box(0.64, 0.11, 0.01, M.black, 0, 0, 0));
-  for (const y of [-0.03, 0, 0.03]) grille.add(box(0.62, 0.006, 0.008, trim, 0, y, 0.006));
-  grille.add(at(disc(0.055, M.chrome, 0.012), 0, 0, 0.01), at(disc(0.04, M.brake, 0.012), 0, 0, 0.014));
+  // Grille and big lower intake sit in recesses carved in the loft (x +-0.33).
+  const grille = faceOn(0, 0.615, 0.6, 1, 0.004);
+  grille.add(box(0.62, 0.1, 0.01, M.black, 0, 0, 0));
+  for (const y of [-0.028, 0, 0.028]) grille.add(box(0.6, 0.006, 0.008, trim, 0, y, 0.006));
+  grille.add(at(disc(0.048, M.chrome, 0.012), 0, 0.005, 0.012), at(disc(0.036, M.brake, 0.012), 0, 0.005, 0.016));
   group.add(grille);
-  const intake = onNose(0, 0.39, 1, 0.008);
-  intake.add(box(0.64, 0.12, 0.01, M.black, 0, 0, 0));
-  for (const y of [-0.04, -0.015, 0.01, 0.035]) intake.add(box(0.62, 0.006, 0.008, trim, 0, y, 0.006));
-  intake.add(box(0.34, 0.1, 0.012, M.white, 0, 0, 0.01));
+  const intake = faceOn(0, 0.41, 0.6, 1, 0.004);
+  intake.add(box(0.62, 0.2, 0.01, M.black, 0, 0, 0));
+  for (const y of [-0.075, -0.045, -0.015, 0.015, 0.045, 0.075]) intake.add(box(0.6, 0.006, 0.008, trim, 0, y, 0.006));
+  intake.add(box(0.33, 0.1, 0.012, M.white, 0, -0.01, 0.012));
   group.add(intake);
 
   // --- Rear: four round lights on the tail panel, badge, plate, two pairs of tailpipes, wing -----
