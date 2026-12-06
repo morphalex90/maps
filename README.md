@@ -40,3 +40,9 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 - `src/minimap.js`, `src/labels.js`, `src/search.js` (Photon geocoder), `src/car.js`, `src/main.js`
 
 Map data © OpenStreetMap contributors (ODbL), tiles by OpenFreeMap, terrain by AWS Terrain Tiles (Mapzen/Tilezen sources), search by Photon.
+
+## Deploy
+
+The game is a static site (`npm run build` → `dist/`). Pushing to `main` builds and publishes it to GitHub Pages
+via `.github/workflows/deploy.yml` (enable it once in the repo: Settings → Pages → Source: **GitHub Actions**).
+`vite.config.js` uses relative asset paths, so it works under `https://<user>.github.io/<repo>/` or a custom domain.
