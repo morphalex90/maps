@@ -1,0 +1,288 @@
+import * as THREE from 'three';
+import { makeProjection, closestOnSegment } from './geo.js';
+import { SegmentGrid } from './grid.js';
+import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
+import { buildSignMeshes } from './signs.js';
+import { makeHeightSampler } from './terrain.js';
+
+// Streams OpenFreeMap vector tiles (OpenMapTiles schema, z14 ≈ 1.5–2.4 km per tile) around the car.
+const TILEJSON = 'https://tiles.openfreemap.org/planet';
+const LOAD_DIST = 600; // load tiles within this many meters of the car
+const UNLOAD_DIST = 1500; // drop tiles farther than this
+const WORKERS = 2;
+
+export class World {
+  labels = [];
+  onChange = () => {};
+
+  constructor(scene, origin) {
+    this.scene = scene;
+    this.origin = origin;
+    this.proj = makeProjection(origin.lat, origin.lon);
+    this.chunks = new Map(); // "x/y" -> chunk ({ loading: true } while in flight)
+    this.materials = makeMaterials();
+
+    this.jobs = new Map();
+    this.jobId = 0;
+    this.workers = Array.from({ length: WORKERS }, () => {
+      const w = new Worker(new URL('./tileWorker.js', import.meta.url), { type: 'module' });
+      w.onmessage = ({ data }) => {
+        const job = this.jobs.get(data.id);
+        this.jobs.delete(data.id);
+        if (data.error) job.reject(new Error(data.error));
+        else job.resolve(data.result);
+      };
+      return w;
+    });
+
+    // Endless ground plane that follows the car.
+    this.ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(6000, 6000).rotateX(-Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: '#9a9a8a', roughness: 1 }),
+    );
+    this.ground.receiveShadow = true;
+    scene.add(this.ground);
+  }
+
+  /** Loads the tiles around the origin. Resolves once the player can spawn. */
+  async init(onStatus) {
+    const res = await fetch(TILEJSON);
+    if (!res.ok) throw new Error(`Tile service error ${res.status}`);
+    this.tileUrl = (await res.json()).tiles[0];
+
+    const keys = this.tilesNear(0, 0, LOAD_DIST);
+    let done = 0;
+    onStatus(`Loading map tiles… 0/${keys.length}`);
+    await Promise.all(keys.map((k) => this.load(k).then(() => onStatus(`Loading map tiles… ${++done}/${keys.length}`))));
+
+    let best = null;
+    for (const c of this.chunks.values()) if (c.spawn && (!best || c.spawn.d < best.d)) best = c.spawn;
+    this.spawn = best ? { x: best.x, z: best.z } : { x: 0, z: 0 };
+    this.update(this.spawn.x, this.spawn.z);
+  }
+
+  /** Call periodically with the car position: streams tiles in and out. */
+  update(x, z) {
+    // Fallback ground far below the terrain, only visible where tiles haven't loaded yet.
+    this.lastHeight = this.heightAt(x, z);
+    this.ground.position.set(x, this.lastHeight - 40, z);
+    for (const k of this.tilesNear(x, z, LOAD_DIST)) {
+      if (!this.chunks.has(k)) this.load(k).catch((err) => console.warn(`Tile ${k} failed:`, err));
+    }
+    for (const [k, c] of this.chunks) {
+      if (c.bounds && rectDistance(c.bounds, x, -z) > UNLOAD_DIST) this.unload(k);
+    }
+  }
+
+  /** Tile keys whose area intersects the square (x, z) ± dist. */
+  tilesNear(x, z, dist) {
+    const { unproject } = this.proj;
+    const sw = unproject(x - dist, -z - dist);
+    const ne = unproject(x + dist, -z + dist);
+    const [x0, y1] = lonLatToTile(sw.lon, sw.lat);
+    const [x1, y0] = lonLatToTile(ne.lon, ne.lat);
+    const keys = [];
+    for (let tx = Math.floor(x0); tx <= Math.floor(x1); tx++) {
+      for (let ty = Math.floor(y0); ty <= Math.floor(y1); ty++) keys.push(`${tx}/${ty}`);
+    }
+    return keys;
+  }
+
+  async load(key) {
+    const marker = { loading: true };
+    this.chunks.set(key, marker);
+    const [tx, ty] = key.split('/').map(Number);
+    const url = this.tileUrl.replace('{z}', TILE_ZOOM).replace('{x}', tx).replace('{y}', ty);
+
+    let buffer = null;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const r = await fetch(url);
+        if (r.status === 204 || r.status === 404) break; // empty tile (open sea, etc.)
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        buffer = await r.arrayBuffer();
+        break;
+      } catch (err) {
+        if (attempt >= 2) {
+          if (this.chunks.get(key) === marker) this.chunks.delete(key); // allow a later retry
+          throw err;
+        }
+        await new Promise((ok) => setTimeout(ok, 1000 * (attempt + 1)));
+      }
+    }
+
+    if (!buffer?.byteLength) buffer = null;
+    // The worker also fetches the terrain heightmap, so empty tiles (sea) still get ground.
+    const result = await this.run({ z: TILE_ZOOM, x: tx, y: ty, buffer, origin: this.origin }, buffer ? [buffer] : []);
+    if (this.chunks.get(key) !== marker) {
+      result.minimap?.bitmap.close(); // unloaded while we were working
+      return;
+    }
+    this.chunks.set(key, this.buildChunk(result));
+    this.changed();
+  }
+
+  run(msg, transfer) {
+    const id = ++this.jobId;
+    const worker = this.workers[id % this.workers.length];
+    return new Promise((resolve, reject) => {
+      this.jobs.set(id, { resolve, reject });
+      worker.postMessage({ id, ...msg }, transfer);
+    });
+  }
+
+  buildChunk(r) {
+    const group = new THREE.Group();
+    const heightAt = makeHeightSampler(r.heightmap, r.bounds);
+    if (r.terrain) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(r.terrain.pos, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(r.terrain.normal, 3));
+      geo.setIndex(new THREE.BufferAttribute(r.terrain.index, 1));
+      geo.computeBoundingSphere();
+      const mesh = new THREE.Mesh(geo, this.materials.terrain);
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    }
+    for (const [name, cast] of [['areas', false], ['roads', false], ['walls', true], ['roofs', true]]) {
+      const m = r.meshes[name];
+      if (!m.pos.length) continue;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(m.normal, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(m.uv, 2));
+      geo.setAttribute('color', new THREE.BufferAttribute(m.col, 3));
+      geo.computeBoundingSphere();
+      const mesh = new THREE.Mesh(geo, this.materials[name]);
+      mesh.receiveShadow = true;
+      mesh.castShadow = cast;
+      group.add(mesh);
+    }
+    const signs = buildSignMeshes(r.signs, heightAt);
+    group.add(signs.group);
+    this.scene.add(group);
+
+    const buildingGrid = new SegmentGrid(16);
+    const c = r.collision;
+    for (let i = 0; i < c.length; i += 4) buildingGrid.add(c[i], c[i + 1], c[i + 2], c[i + 3]);
+    const roadGrid = new SegmentGrid(16);
+    const { segs, idx, list } = r.names;
+    for (let i = 0, j = 0; i < segs.length; i += 4, j++) {
+      roadGrid.add(segs[i], segs[i + 1], segs[i + 2], segs[i + 3], list[idx[j]]);
+    }
+
+    return {
+      group,
+      signs,
+      heightAt,
+      buildingGrid,
+      roadGrid,
+      bounds: r.bounds,
+      labels: r.labels,
+      spawn: r.spawn,
+      minimap: r.minimap ? { bitmap: r.minimap.bitmap, bounds: r.bounds } : null,
+      buildings: r.stats.buildings,
+    };
+  }
+
+  unload(key) {
+    const c = this.chunks.get(key);
+    this.chunks.delete(key);
+    if (!c?.group) return;
+    this.scene.remove(c.group);
+    for (const m of c.group.children) m.geometry?.dispose();
+    c.signs.dispose();
+    c.minimap?.bitmap.close();
+    this.changed();
+  }
+
+  changed() {
+    this.labels = [];
+    for (const c of this.chunks.values()) if (c.labels) this.labels.push(...c.labels);
+    this.labels.sort((a, b) => b.len - a.len); // long streets first: they win minimap label space
+    this.onChange();
+  }
+
+  /** Terrain height (m) at world x/z, from whichever loaded tile contains the point. */
+  heightAt(x, z) {
+    const e = x;
+    const n = -z;
+    for (const c of this.chunks.values()) {
+      const b = c.bounds;
+      if (c.heightAt && e >= b.minE && e <= b.maxE && n >= b.minN && n <= b.maxN) return c.heightAt(e, n);
+    }
+    return this.lastHeight ?? 0;
+  }
+
+  /** Collision query across loaded tiles (same interface as SegmentGrid). */
+  query(x, z, r, fn) {
+    for (const c of this.chunks.values()) c.buildingGrid?.query(x, z, r, fn);
+  }
+
+  nearestStreet(x, z, maxDist = 30) {
+    let best = null;
+    let bestD = maxDist;
+    for (const c of this.chunks.values()) {
+      c.roadGrid?.query(x, z, maxDist, (seg) => {
+        const [cx, cz] = closestOnSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+        const d = Math.hypot(x - cx, z - cz);
+        if (d < bestD) {
+          bestD = d;
+          best = seg.data;
+        }
+      });
+    }
+    return best;
+  }
+
+  minimapTiles() {
+    return [...this.chunks.values()].filter((c) => c.minimap).map((c) => c.minimap);
+  }
+
+  get buildingCount() {
+    let n = 0;
+    for (const c of this.chunks.values()) n += c.buildings ?? 0;
+    return n;
+  }
+}
+
+function rectDistance({ minE, maxE, minN, maxN }, e, n) {
+  const dx = Math.max(minE - e, 0, e - maxE);
+  const dy = Math.max(minN - n, 0, n - maxN);
+  return Math.hypot(dx, dy);
+}
+
+function windowTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 64;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, 64, 64);
+  g.fillStyle = '#3a4656';
+  g.fillRect(20, 16, 24, 32);
+  g.fillStyle = '#d8d2c8';
+  g.fillRect(17, 48, 30, 3);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+
+function makeMaterials() {
+  const flat = (factor) =>
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.95,
+      polygonOffset: true,
+      polygonOffsetFactor: factor,
+      polygonOffsetUnits: factor,
+    });
+  return {
+    terrain: new THREE.MeshStandardMaterial({ color: '#9a9a8a', roughness: 1, side: THREE.DoubleSide }),
+    areas: flat(-1),
+    roads: flat(-2),
+    walls: new THREE.MeshStandardMaterial({ vertexColors: true, map: windowTexture(), roughness: 0.85 }),
+    roofs: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide }),
+  };
+}

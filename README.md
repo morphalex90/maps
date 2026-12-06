@@ -1,0 +1,34 @@
+# OSM City
+
+Browser driving game on real-world streets from OpenStreetMap (three.js + Vite).
+
+```sh
+npm install
+npm run dev
+```
+
+Open http://localhost:5173 and use the search bar, or pass coordinates:
+
+```
+http://localhost:5173/?lat=40.7580&lon=-73.9855   # Times Square
+```
+
+Controls: WASD / arrows drive, Space handbrake, R respawn, +/− minimap zoom, / search.
+
+## How it works
+
+Map data streams in as [OpenFreeMap](https://openfreemap.org) vector tiles (OpenMapTiles schema, zoom 14,
+~2 km per tile). Tiles within 600 m of the car load in Web Workers; tiles beyond 1.5 km are unloaded,
+so you can drive indefinitely.
+
+Terrain comes from the public [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium
+PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and the car are draped on it.
+
+- `src/world.js` – tile streaming, chunk meshes, collision + street-name lookup across tiles
+- `src/tileWorker.js` – decodes a tile, clips to tile edges, builds meshes, signs, labels, minimap image
+- `src/terrain.js` – heightmap decoding, height sampling, terrain mesh
+- `src/meshing.js` – building extrusion, road ribbons, polygon fill (pure, worker-safe)
+- `src/signPlacement.js` / `src/signs.js` – street-name signposts at intersections
+- `src/minimap.js`, `src/labels.js`, `src/search.js` (Photon geocoder), `src/car.js`, `src/main.js`
+
+Map data © OpenStreetMap contributors (ODbL), tiles by OpenFreeMap, terrain by AWS Terrain Tiles (Mapzen/Tilezen sources), search by Photon.
