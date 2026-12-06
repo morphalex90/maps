@@ -571,6 +571,64 @@ export function buildGolf4({ frontAxle: F, rearAxle: Rr, wheelR }) {
 // Square, muscular coupé: deep front bumper with a big intake, angular headlights, flared fenders,
 // short rear deck with a tall rear wing, four round tail lights, single big tailpipe. Bayside blue.
 
+/** Smooths an indexed geometry in place: posIters Laplacian passes on the positions (open edges
+ *  stay put; with mask(x, y, z), only where it is true), then normals averaged with their neighbours
+ *  nrmIters times. Returns the geometry. */
+function relax(geo, posIters, nrmIters, mask = null) {
+  const idx = geo.index.array;
+  const n = geo.attributes.position.count;
+  const nb = Array.from({ length: n }, () => new Set());
+  const edges = new Map();
+  for (let i = 0; i < idx.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const a = idx[i + k];
+      const b = idx[i + ((k + 1) % 3)];
+      nb[a].add(b);
+      nb[b].add(a);
+      const key = a < b ? a * n + b : b * n + a;
+      edges.set(key, (edges.get(key) || 0) + 1);
+    }
+  }
+  const fixed = new Uint8Array(n);
+  for (const [key, c] of edges) {
+    if (c === 1) {
+      fixed[Math.floor(key / n)] = 1;
+      fixed[key % n] = 1;
+    }
+  }
+  const pos = geo.attributes.position;
+  if (mask) for (let v = 0; v < n; v++) if (!mask(pos.getX(v), pos.getY(v), pos.getZ(v))) fixed[v] = 1;
+  const average = (arr, skip) => {
+    const out = arr.slice();
+    for (let v = 0; v < n; v++) {
+      if (skip && skip[v]) continue;
+      let x = 0, y = 0, z = 0;
+      for (const w of nb[v]) {
+        x += arr[3 * w];
+        y += arr[3 * w + 1];
+        z += arr[3 * w + 2];
+      }
+      const k = nb[v].size || 1;
+      out[3 * v] = 0.5 * arr[3 * v] + (0.5 * x) / k;
+      out[3 * v + 1] = 0.5 * arr[3 * v + 1] + (0.5 * y) / k;
+      out[3 * v + 2] = 0.5 * arr[3 * v + 2] + (0.5 * z) / k;
+    }
+    return out;
+  };
+  for (let i = 0; i < posIters; i++) pos.array.set(average(pos.array, fixed));
+  geo.computeVertexNormals();
+  const nrm = geo.attributes.normal;
+  for (let i = 0; i < nrmIters; i++) nrm.array.set(average(nrm.array));
+  const a = nrm.array;
+  for (let i = 0; i < a.length; i += 3) {
+    const l = Math.hypot(a[i], a[i + 1], a[i + 2]) || 1;
+    a[i] /= l;
+    a[i + 1] /= l;
+    a[i + 2] /= l;
+  }
+  return geo;
+}
+
 export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
   // Body lofted through cross-sections measured off a reference 3D model of the R34 GT-R (half
   // width at 41 heights per station, every ~3 cm along the car; wheels, mirrors and wing removed,
@@ -620,9 +678,11 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setIndex(idx);
-  const merged = mergeVertices(geo, 1e-4); // joins the duplicated centre-line points
-  merged.computeVertexNormals();
-  const shell = new THREE.Mesh(merged, M.paint);
+  // mergeVertices joins the duplicated centre-line points; averaging the normals over neighbours
+  // hides the shading streaks where the stations slice steep faces (bumper) at a shallow angle.
+  // The lower nose and tail (bumper faces, sliced almost edge-on) also get their positions relaxed.
+  const lowEnds = (x, y, z) => y < 0.36 && (z > 1.95 || z < -2.05);
+  const shell = new THREE.Mesh(relax(mergeVertices(geo, 1e-4), 10, 2, lowEnds), M.paint);
   group.add(shell);
   shell.updateMatrixWorld(true);
 
@@ -716,7 +776,7 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
   // Hit test with the centre-out direction (rays travel inwards from far outside).
   const hitFromInside = (C, th, y, s) => hit(C.x, y, C.z, [-s * Math.sin(th), 0, -Math.cos(th)]);
   /** Flat outline (u, v) laid onto the body: subdivided, every vertex projected with project(u, v). */
-  const drapeShape = (pts, project, off, material, levels = 4) => {
+  const drapeShape = (pts, project, off, material, levels = 4, relaxIters = 0) => {
     const flat = new THREE.ShapeGeometry(new THREE.Shape(pts.map(([u, v]) => new THREE.Vector2(u, v)))).toNonIndexed();
     let tris = [];
     const src = flat.attributes.position.array;
@@ -737,18 +797,17 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
       if (q.some((x) => !x)) continue;
       for (const p of q) v.push(p.x, p.y, p.z);
     }
+    // Face outwards whatever the winding of the outline.
+    const probe = project(pts[0][0] * 0.5 + pts[2][0] * 0.5, pts[0][1] * 0.5 + pts[2][1] * 0.5);
+    if (probe && v.length) {
+      const [a, b, c] = [0, 3, 6].map((i) => new THREE.Vector3(v[i], v[i + 1], v[i + 2]));
+      if (b.sub(a).cross(c.sub(a)).dot(probe.n) < 0) {
+        for (let i = 0; i < v.length; i += 9) for (let k = 0; k < 3; k++) [v[i + 3 + k], v[i + 6 + k]] = [v[i + 6 + k], v[i + 3 + k]];
+      }
+    }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
-    g.computeVertexNormals();
-    // Face outwards whatever the winding of the outline.
-    const nrm = g.attributes.normal;
-    const probe = project(pts[0][0] * 0.5 + pts[2][0] * 0.5, pts[0][1] * 0.5 + pts[2][1] * 0.5);
-    if (probe && nrm.count && new THREE.Vector3(nrm.getX(0), nrm.getY(0), nrm.getZ(0)).dot(probe.n) < 0) {
-      for (let i = 0; i < v.length; i += 9) for (let k = 0; k < 3; k++) [v[i + 3 + k], v[i + 6 + k]] = [v[i + 6 + k], v[i + 3 + k]];
-      g.attributes.position.array.set(v);
-      g.computeVertexNormals();
-    }
-    return new THREE.Mesh(g, material);
+    return new THREE.Mesh(relax(mergeVertices(g, 1e-5), relaxIters, 2), material);
   };
   // Glass: windshield and rear window projected from above, side windows from the side, each on
   // a black frame slightly larger.
@@ -756,14 +815,14 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
   const ws = [[-0.64, 0.64], [0.64, 0.64], [0.56, 0.1], [-0.56, 0.1]];
   const bw = [[-0.56, -1.1], [0.56, -1.1], [0.62, -1.68], [-0.62, -1.68]];
   const grow = (pts, k) => pts.map(([u, v]) => [u * (1 + k), v]);
-  group.add(drapeShape(grow(ws, 0.04), fromTop, 0.004, blackS), drapeShape(ws, fromTop, 0.008, glass));
-  group.add(drapeShape(grow(bw, 0.04), fromTop, 0.004, blackS), drapeShape(bw, fromTop, 0.008, glass));
+  group.add(drapeShape(grow(ws, 0.04), fromTop, 0.004, blackS), drapeShape(ws, fromTop, 0.012, glass, 4, 6));
+  group.add(drapeShape(grow(bw, 0.04), fromTop, 0.004, blackS), drapeShape(bw, fromTop, 0.012, glass, 4, 6));
   for (const s of [-1, 1]) {
     const fromSide = (z, y) => hit(0, y, z, [-s, 0, 0]);
     const frame = [[0.56, 0.93], [0.06, 1.29], [-0.57, 1.31], [-1.06, 1.3], [-1.22, 0.96]];
     const front = [[0.5, 0.955], [0.04, 1.27], [-0.55, 1.285], [-0.565, 0.955]];
     const rear = [[-0.64, 0.965], [-0.64, 1.285], [-1.03, 1.28], [-1.18, 0.975]];
-    group.add(drapeShape(frame, fromSide, 0.004, blackS), drapeShape(front, fromSide, 0.008, glass), drapeShape(rear, fromSide, 0.008, glass));
+    group.add(drapeShape(frame, fromSide, 0.004, blackS), drapeShape(front, fromSide, 0.012, glass, 4, 6), drapeShape(rear, fromSide, 0.012, glass, 4, 6));
   }
 
   // --- Front: headlights x 0.40-0.735, y 0.59-0.74, wrapping round the corner -------------------
@@ -846,13 +905,31 @@ export function buildR34({ frontAxle: F, rearAxle: Rr, wheelR }) {
     const h = hit(x, 0.32, 0, [0, 0, 1]); // rear surface behind the tip
     pipes.push(tailpipe(group, M, x, 0.32, (h ? h.p.z : -2.4) - 0.04, 0.042));
   }
-  // Wing: blade 1.34 wide, 0.36 chord, rising 14 deg towards the back; two uprights; end plates.
-  const wing = box(1.3, 0.018, 0.34, M.paint, 0, 1.2, -2.215);
-  wing.rotation.x = 0.1;
-  group.add(wing);
+  // Wing (side profiles traced off the reference): cambered blade with an upswept tail between
+  // two end plates, on two tapered pylons with a stepped foot.
+  /** Side profile [(z, y)] extruded w across the car, centred on x. */
+  const fin = (pts, w, x, material) => {
+    const g = new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([z, y]) => new THREE.Vector2(z, y))), { depth: w, bevelEnabled: false });
+    g.translate(0, 0, -w / 2);
+    g.rotateY(-Math.PI / 2);
+    g.translate(x, 0, 0);
+    return new THREE.Mesh(g, material);
+  };
+  const blade = [
+    [-2.098, 1.18], [-2.1, 1.167], [-2.109, 1.157], [-2.122, 1.146], [-2.15, 1.137], [-2.19, 1.134], [-2.232, 1.137],
+    [-2.272, 1.146], [-2.306, 1.16], [-2.341, 1.181], [-2.364, 1.198], [-2.372, 1.215], [-2.366, 1.229], [-2.352, 1.234],
+    [-2.23, 1.216], [-2.113, 1.199], [-2.102, 1.192],
+  ];
+  group.add(fin(blade, 1.32, 0, M.paint));
+  const endPlate = [
+    [-2.035, 1.18], [-2.043, 1.157], [-2.083, 1.143], [-2.146, 1.127], [-2.217, 1.119], [-2.298, 1.118], [-2.342, 1.126],
+    [-2.371, 1.141], [-2.386, 1.164], [-2.392, 1.195], [-2.386, 1.221], [-2.364, 1.244], [-2.333, 1.249], [-2.054, 1.199], [-2.04, 1.194],
+  ];
+  const pylon = [[-2.31, 0.985], [-2.05, 0.985], [-2.05, 1.005], [-2.09, 1.04], [-2.14, 1.14], [-2.29, 1.14], [-2.29, 1.04], [-2.31, 1.015]];
+  const foot = [[-2.32, 0.98], [-2.04, 0.98], [-2.04, 1.0], [-2.32, 1.0]];
   for (const s of [-1, 1]) {
-    group.add(box(0.045, 0.13, 0.12, M.paint, s * 0.42, 1.08, -2.19));
-    group.add(box(0.02, 0.12, 0.36, M.paint, s * 0.66, 1.19, -2.215));
+    group.add(fin(endPlate, 0.012, s * 0.665, M.paint));
+    group.add(fin(pylon, 0.06, s * 0.419, M.paint), fin(foot, 0.1, s * 0.419, M.paint));
   }
 
   // --- Flanks: handles, mirrors ----------------------------------------------------------------
