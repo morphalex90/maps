@@ -4,6 +4,7 @@ import { Car } from './car.js';
 import { Minimap } from './minimap.js';
 import { StreetLabels } from './labels.js';
 import { initSearch } from './search.js';
+import { deleteLegacyCaches } from './cache.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -60,6 +61,7 @@ addEventListener('keydown', onKey(true));
 addEventListener('keyup', onKey(false));
 
 async function start() {
+  deleteLegacyCaches();
   // Location via URL: ?lat=41.8902&lon=12.4922  (default: Rome, Colosseum)
   const q = new URLSearchParams(location.search);
   const lat = parseFloat(q.get('lat') ?? '41.8902');

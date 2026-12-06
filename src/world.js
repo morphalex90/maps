@@ -5,6 +5,7 @@ import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
 import { buildSignMeshes } from './signs.js';
 import { makeHeightSampler } from './terrain.js';
 import { makeFacadeMaterials } from './facades.js';
+import { cachedFetch } from './cache.js';
 
 // Streams OpenFreeMap vector tiles (OpenMapTiles schema, z14 ≈ 1.5–2.4 km per tile) around the car.
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
@@ -47,7 +48,7 @@ export class World {
 
   /** Loads the tiles around the origin. Resolves once the player can spawn. */
   async init(onStatus) {
-    const res = await fetch(TILEJSON);
+    const res = await cachedFetch(TILEJSON, { networkFirst: true }); // tile URLs are versioned; refresh when online
     if (!res.ok) throw new Error(`Tile service error ${res.status}`);
     this.tileUrl = (await res.json()).tiles[0];
 
@@ -98,7 +99,7 @@ export class World {
     let buffer = null;
     for (let attempt = 0; ; attempt++) {
       try {
-        const r = await fetch(url);
+        const r = await cachedFetch(url);
         if (r.status === 204 || r.status === 404) break; // empty tile (open sea, etc.)
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         buffer = await r.arrayBuffer();

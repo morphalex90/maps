@@ -1,13 +1,15 @@
 // Terrain elevation from the public AWS Terrain Tiles (Terrarium PNG encoding, Mapzen/Tilezen).
 // One 256×256 heightmap per map tile (z14 ≈ 7 m per sample). Worker-safe (no DOM).
 
+import { cachedFetch } from './cache.js';
+
 const DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const SKIRT = 15; // meters: vertical strip on tile edges hides cracks between neighbouring heightmaps
 
 /** Returns Float32Array(N*N) of meters (row 0 = north edge), or null when unavailable. */
 export async function fetchHeightmap(z, x, y) {
   try {
-    const res = await fetch(DEM_URL.replace('{z}', z).replace('{x}', x).replace('{y}', y));
+    const res = await cachedFetch(DEM_URL.replace('{z}', z).replace('{x}', x).replace('{y}', y));
     if (!res.ok) return null;
     const bmp = await createImageBitmap(await res.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const N = bmp.width;
