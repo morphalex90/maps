@@ -30,7 +30,7 @@
       #search li strong { font-size: 14px; color: #222; }
       #search li span { font-size: 12px; color: #666; }
       #street { font-size: 26px; font-weight: 700; }
-      #speed { font-size: 18px; margin-top: 4px; }
+      #dash { display: block; width: 190px; height: 190px; margin: 0 0 6px auto; }
       #altitude { font-size: 14px; margin-top: 2px; }
       #coords { font-size: 12px; opacity: 0.8; }
       #help { position: fixed; top: 12px; right: 16px; text-align: right; max-width: calc(50vw - 240px); color: #fff; font-size: 13px; text-shadow: 0 1px 3px #000a; }
@@ -43,7 +43,7 @@
   <body>
     <div id="loading">Building city…</div>
     <div id="fps"></div>
-    <div id="help">WASD / arrows drive · Space handbrake · R respawn · +/− minimap zoom · / search</div>
+    <div id="help">WASD / arrows drive · Space handbrake · Shift NOS · R respawn · M mute · +/− minimap zoom · / search</div>
     <div id="search">
       <input type="search" placeholder="Search an address or place…  ( / )" autocomplete="off" spellcheck="false" aria-label="Search address" />
       <ul hidden></ul>
@@ -53,7 +53,7 @@
       <button id="zoom-in" tabindex="-1" title="Zoom in (+)">+</button>
       <button id="zoom-out" tabindex="-1" title="Zoom out (−)">−</button>
     </div>
-    <div id="hud"><div id="street"></div><div id="speed"></div><div id="altitude"></div><div id="coords"></div></div>
+    <div id="hud"><canvas id="dash"></canvas><div id="street"></div><div id="altitude"></div><div id="coords"></div></div>
     <div id="credit">© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors · tiles <a href="https://openfreemap.org" target="_blank">OpenFreeMap</a> · terrain <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank">AWS Terrain Tiles</a> · search <a href="https://photon.komoot.io" target="_blank">Photon</a></div>
     <script type="module" src="/src/main.js"></script>
   </body>

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { World } from './world.js';
 import { Car } from './car.js';
+import { CarAudio } from './audio.js';
+import { Dashboard } from './dashboard.js';
 import { Minimap } from './minimap.js';
 import { StreetLabels } from './labels.js';
 import { initSearch } from './search.js';
@@ -37,13 +39,14 @@ addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight);
 });
 
-const input = { forward: false, back: false, left: false, right: false, handbrake: false };
+const input = { forward: false, back: false, left: false, right: false, handbrake: false, nos: false };
 const KEYS = {
   KeyW: 'forward', ArrowUp: 'forward',
   KeyS: 'back', ArrowDown: 'back',
   KeyA: 'left', ArrowLeft: 'left',
   KeyD: 'right', ArrowRight: 'right',
   Space: 'handbrake',
+  ShiftLeft: 'nos', ShiftRight: 'nos', KeyN: 'nos',
 };
 /** True while the user is typing in a text field (search bar): game keys must not fire. */
 const typing = (e) => e.target instanceof HTMLInputElement;
@@ -113,11 +116,24 @@ async function start() {
   world.onChange();
 
   const car = new Car();
-  scene.add(car.object);
+  scene.add(car.object, car.exhaust.object);
+  const sizeSmoke = () => car.exhaust.setViewport(innerHeight * renderer.getPixelRatio(), camera.fov);
+  sizeSmoke();
+  addEventListener('resize', sizeSmoke);
   const respawn = () => car.place(world.spawn.x, world.spawn.z, NORTH, world.heightAt(world.spawn.x, world.spawn.z));
   respawn();
-  if (import.meta.env.DEV) window.game = { car, camera, world }; // debugging hook
+  if (import.meta.env.DEV) window.game = { car, camera, world, renderer, scene }; // debugging hook
   addEventListener('keydown', (e) => !typing(e) && e.code === 'KeyR' && respawn());
+
+  // Sound starts with the first key press (browsers block audio until the user interacts).
+  const audio = new CarAudio();
+  addEventListener('keydown', (e) => {
+    if (typing(e)) return;
+    audio.start();
+    if (e.code === 'KeyM') audio.toggleMute();
+  });
+  addEventListener('pointerdown', () => audio.start());
+  if (import.meta.env.DEV) window.game.audio = audio;
 
   const fwd = new THREE.Vector3();
   const camTarget = new THREE.Vector3();
@@ -132,6 +148,7 @@ async function start() {
 
   let hudTimer = 0;
   let streamTimer = 0;
+  const dashboard = new Dashboard($('dash'));
   const fpsEl = $('fps');
   let fpsFrames = 0;
   let fpsStart = performance.now();
@@ -141,6 +158,7 @@ async function start() {
     timer.update(time);
     const dt = Math.min(timer.getDelta(), 0.05);
     car.update(dt, input, world);
+    audio.update(dt, car);
     streamTimer -= dt;
     if (streamTimer <= 0) {
       streamTimer = 0.5;
@@ -153,6 +171,12 @@ async function start() {
     camera.position.y = Math.max(camera.position.y, world.heightAt(camera.position.x, camera.position.z) + 1.5);
     lookAt.copy(car.position).addScaledVector(fwd, 4).setY(car.position.y + 1.5);
     camera.lookAt(lookAt);
+    // NOS: the view widens a little, for a sense of speed.
+    const fov = car.nosActive ? 76 : 65;
+    if (Math.abs(camera.fov - fov) > 0.05) {
+      camera.fov += (fov - camera.fov) * (1 - Math.exp(-dt * 4));
+      camera.updateProjectionMatrix();
+    }
 
     sun.position.copy(car.position).add(SUN_OFFSET);
     sun.target.position.copy(car.position);
@@ -163,6 +187,8 @@ async function start() {
       updateHud(world, car);
       streetLabels.update(car.position.x, car.position.z);
     }
+    dashboard.track(car.position.x, car.position.z);
+    dashboard.draw(dt, car);
     minimap.draw(car.position.x, car.position.z, car.heading, world.labels);
     renderer.render(scene, camera);
 
@@ -182,7 +208,6 @@ async function start() {
 function updateHud(world, car) {
   const { x, z } = car.position;
   const { lat, lon } = world.proj.unproject(x, -z);
-  $('speed').textContent = `${Math.round(Math.abs(car.speed) * 3.6)} km/h`;
   $('street').textContent = world.nearestStreet(x, z) ?? '';
   // Car height above sea level (terrain or bridge deck under the wheels).
   $('altitude').textContent = `${Math.round(car.position.y - 0.22)} m a.s.l.`;
