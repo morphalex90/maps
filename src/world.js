@@ -180,6 +180,13 @@ export class World {
       bridgeGrid.add(b[i], b[i + 1], b[i + 3], b[i + 4], { ya: b[i + 2], yb: b[i + 5], halfW: b[i + 6] });
     }
 
+    // Roads on the ground: smoothed and level across, so the car follows them, not the raw terrain.
+    const surfaceGrid = new SegmentGrid(16);
+    const sf = r.surfaces;
+    for (let i = 0; i < sf.length; i += 7) {
+      surfaceGrid.add(sf[i], sf[i + 1], sf[i + 3], sf[i + 4], { ya: sf[i + 2], yb: sf[i + 5], halfW: sf[i + 6] });
+    }
+
     const buildingGrid = new SegmentGrid(16);
     const c = r.collision;
     for (let i = 0; i < c.length; i += 4) buildingGrid.add(c[i], c[i + 1], c[i + 2], c[i + 3]);
@@ -195,6 +202,7 @@ export class World {
       shopSigns,
       props,
       bridgeGrid,
+      surfaceGrid,
       heightAt,
       buildingGrid,
       roadGrid,
@@ -239,24 +247,35 @@ export class World {
   }
 
   /**
-   * Surface the car drives on: terrain, or a bridge deck when the car is on (or just below) it.
-   * currentY lets the car pass under bridges instead of popping up onto them.
+   * Surface the car drives on: a road's smoothed surface (else the terrain), or a bridge deck when
+   * the car is on (or just below) it. currentY lets the car pass under bridges instead of popping
+   * up onto them.
    */
   groundAt(x, z, currentY = Infinity) {
-    let y = this.heightAt(x, z);
+    let road = -Infinity;
+    this.#decksAt('surfaceGrid', x, z, (deck) => {
+      if (deck > road && deck <= currentY + 1.2) road = deck;
+    });
+    let y = road > -Infinity ? road : this.heightAt(x, z);
+    this.#decksAt('bridgeGrid', x, z, (deck) => {
+      if (deck > y && deck <= currentY + 1.2) y = deck;
+    });
+    return y;
+  }
+
+  /** Height of every deck segment (bridge or road) whose width covers x/z. */
+  #decksAt(grid, x, z, fn) {
     for (const c of this.chunks.values()) {
-      c.bridgeGrid?.query(x, z, 12, (seg) => {
+      c[grid]?.query(x, z, 12, (seg) => {
         const { ya, yb, halfW } = seg.data;
         const dx = seg.bx - seg.ax;
         const dz = seg.bz - seg.az;
         const len2 = dx * dx + dz * dz;
         const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - seg.ax) * dx + (z - seg.az) * dz) / len2)) : 0;
         if (Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t)) > halfW) return;
-        const deck = ya + (yb - ya) * t;
-        if (deck > y && deck <= currentY + 1.2) y = deck;
+        fn(ya + (yb - ya) * t);
       });
     }
-    return y;
   }
 
   /** Collision query across loaded tiles (same interface as SegmentGrid). */

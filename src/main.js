@@ -122,7 +122,7 @@ async function start() {
   const sizeSmoke = () => car.exhaust.setViewport(innerHeight * renderer.getPixelRatio(), camera.fov);
   sizeSmoke();
   addEventListener('resize', sizeSmoke);
-  const respawn = () => car.place(world.spawn.x, world.spawn.z, NORTH, world.heightAt(world.spawn.x, world.spawn.z));
+  const respawn = () => car.place(world.spawn.x, world.spawn.z, NORTH, world.groundAt(world.spawn.x, world.spawn.z));
   respawn();
   if (import.meta.env.DEV) window.game = { car, camera, world, renderer, scene }; // debugging hook
   addEventListener('keydown', (e) => !typing(e) && e.code === 'KeyR' && respawn());

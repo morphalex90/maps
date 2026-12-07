@@ -10,7 +10,7 @@ import { PALETTES, POI_KIND, INDUSTRIAL_LANDUSE, COMMERCIAL_LANDUSE, classify, o
 import { placeSigns } from './signPlacement.js';
 import { fetchHeightmap, makeHeightSampler, buildTerrainMesh } from './terrain.js';
 import {
-  Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure,
+  Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure, roadProfile,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
 
@@ -66,6 +66,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const areas = new Mesher();
   const collision = [];
   const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth
+  const surfaces = []; // road segments on the ground, same layout (smoothed road height)
   const map = { buildings: [], roads: [], areas: [] }; // minimap primitives
   const named = []; // { name, width, foot, pts }
   const occ = new Occupancy();
@@ -146,7 +147,16 @@ async function buildTile({ z, x, y, buffer, origin }) {
       const pts = densify(raw, 6);
       let road = null;
       const profile = bridge ? bridgeProfile(pts, heightAt, lyr, lift) : null;
-      const yAt = profile ? profile.deckAt : lifted(lift);
+      const ground = profile ? null : roadProfile(pts, heightAt, width / 2, lift);
+      const yAt = profile ? profile.deckAt : ground.at;
+      if (ground && !rail) {
+        // The car drives on the smoothed road surface, not the raw terrain.
+        const gy = ground.y;
+        for (let i = 0; i < ground.pts.length - 1; i++) {
+          const [a, b] = [ground.pts[i], ground.pts[i + 1]];
+          surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2);
+        }
+      }
 
       if (rail) {
         addTrack(roads, pts, yAt, subclass !== 'tram'); // trams run embedded in the street
@@ -155,7 +165,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         map.roads.push({ pts, width, foot });
         if (!foot) {
           const seed = Math.round(pts[0][0] * 3 + pts[0][1] * 5);
-          road = { pts, width, cls, oneway: oneway ?? 0, bridge, seed };
+          road = { pts, width, cls, oneway: oneway ?? 0, bridge, seed, yAt };
           carRoads.push(road);
           if (aisle && !bridge) aisles.push(road);
           addRoadMarkings(markings, pts, { cls, width, oneway }, (e, n) => yAt(e, n) + 0.025);
@@ -391,11 +401,12 @@ async function buildTile({ z, x, y, buffer, origin }) {
     for (let i = 0; i < fw.length - 1 && crossings.length < MAX_CROSSINGS; i++) {
       const mid = [(fw[i][0] + fw[i + 1][0]) / 2, (fw[i][1] + fw[i + 1][1]) / 2];
       const road = occ.nearestRoad(mid, 12);
-      if (!road?.info || road.info.bridge || road.dist > road.halfW) continue; // footway segment must lie on a car road
+      if (!road?.info?.road || road.info.bridge || road.dist > road.halfW) continue; // footway segment must lie on a car road
       if (crossings.some((c) => Math.hypot(c[0] - road.foot[0], c[1] - road.foot[1]) < 10)) continue;
       crossings.push(road.foot);
       occ.addPoint(road.foot, road.info.width / 2 + 1.5); // keeps parking bays off the crossing
-      addZebra(markings, road.foot, road.dir, road.info.width, lifted(LIFT.road + 0.03));
+      const ry = road.info.road.yAt;
+      addZebra(markings, road.foot, road.dir, road.info.width, (e, n) => ry(e, n) + 0.03);
     }
   }
 
@@ -411,20 +422,21 @@ async function buildTile({ z, x, y, buffer, origin }) {
   }
   // Parking: car-park stalls along parking aisles, then kerbside bays on residential streets.
   // Parked cars sit on the street slope: height, pitch and roll from the ground under the wheels.
-  const addCar = (p, d) => {
+  // yAt: surface height incl. lift (kerb bays: the street's profile; car parks: the terrain).
+  const addCar = (p, d, yAt = lifted(LIFT.road)) => {
     const rot = Math.atan2(d[1], d[0]);
-    const at = (u, v) => heightAt(p[0] + d[0] * u + d[1] * v, p[1] + d[1] * u - d[0] * v); // v = to the right
+    const at = (u, v) => yAt(p[0] + d[0] * u + d[1] * v, p[1] + d[1] * u - d[0] * v); // v = to the right
     const hf = at(1.35, 0);
     const hb = at(-1.35, 0);
     const hr = at(0, 0.82);
     const hl = at(0, -0.82);
-    const y = (hf + hb + hl + hr) / 4 + LIFT.road;
+    const y = (hf + hb + hl + hr) / 4;
     addProp('parkedCar', p, rot, 1, 1, y, Math.atan2(hf - hb, 2.7), Math.atan2(hl - hr, 1.64));
     addBox(p, rot, 2.1, 0.9);
   };
   const markY = lifted(LIFT.road + 0.03);
   let parked = placeParkingLots(aisles, occ, markings, markY, addCar, MAX_PARKED);
-  parked += placeKerbParking(carRoads, occ, roads, markings, lifted(LIFT.road), markY, COLORS.road, addCar, MAX_PARKED - parked);
+  parked += placeKerbParking(carRoads, occ, roads, markings, COLORS.road, addCar, MAX_PARKED - parked);
 
   placeLamps(carRoads, occ, addProp, MAX_LAMPS);
   placeAvenueTrees(carRoads, occ, addProp, MAX_TREES / 3);
@@ -450,12 +462,13 @@ async function buildTile({ z, x, y, buffer, origin }) {
     };
     const collisionArr = new Float32Array(collision);
     const bridgeArr = new Float32Array(bridges);
+    const surfaceArr = new Float32Array(surfaces);
     const nameSegArr = new Float32Array(nameSegs);
     const nameIdxArr = new Uint32Array(nameIdx);
     const propArrs = Object.fromEntries(Object.entries(props).map(([k, v]) => [k, new Float32Array(v)]));
     const minimap = drawMinimap(map, bounds);
 
-    const transfer = [collisionArr.buffer, bridgeArr.buffer, nameSegArr.buffer, nameIdxArr.buffer];
+    const transfer = [collisionArr.buffer, bridgeArr.buffer, surfaceArr.buffer, nameSegArr.buffer, nameIdxArr.buffer];
     for (const m of Object.values(meshes)) transfer.push(m.pos.buffer, m.normal.buffer, m.uv.buffer, m.col.buffer);
     for (const a of Object.values(propArrs)) transfer.push(a.buffer);
     if (terrain) transfer.push(terrain.pos.buffer, terrain.normal.buffer, terrain.index.buffer);
@@ -471,6 +484,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         heightmap,
         collision: collisionArr,
         bridges: bridgeArr,
+        surfaces: surfaceArr,
         props: propArrs,
         shopSigns,
         names: { segs: nameSegArr, idx: nameIdxArr, list: nameList },

@@ -171,25 +171,84 @@ export function bridgeProfile(line, heightAt, layer, lift) {
   const clearance = dip > 3 ? 0.6 : Math.min(5.5 * Math.max(1, layer || 1), L * 0.12);
   const deck = pts.map((_, i) => Math.max(ground[i] + 0.5, straight(i) + clearance * Math.sin((Math.PI * s[i]) / L)) + lift);
 
-  const deckAt = (e, n) => {
-    let best = Infinity;
-    let y = deck[0];
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      const dx = b[0] - a[0];
-      const dy = b[1] - a[1];
-      const len2 = dx * dx + dy * dy || 1;
-      const t = Math.max(0, Math.min(1, ((e - a[0]) * dx + (n - a[1]) * dy) / len2));
-      const d = (e - a[0] - dx * t) ** 2 + (n - a[1] - dy * t) ** 2;
-      if (d < best) {
-        best = d;
-        y = deck[i] + (deck[i + 1] - deck[i]) * t;
-      }
-    }
-    return y;
-  };
+  const deckAt = profileSampler(pts, deck, 0); // always the true nearest segment
   return { pts, deck, ground, deckAt };
+}
+
+// --- Road profiles ---------------------------------------------------------------------------
+
+const SMOOTH_R = 15; // meters: half-window of the along-road height smoothing
+const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten by the draw lift)
+
+/**
+ * Heights along a road on the ground. Real roads are level across their width and change grade
+ * gradually, so the profile is sampled on the centreline and both edges, smoothed along the road,
+ * and shared by the whole cross-section. Never more than DIP below the terrain under the road
+ * (no ground poking through). Ends are not smoothed, so roads meeting at a junction match there.
+ * Returns { pts, y, at(e, n) } with pts densified and lift included.
+ */
+export function roadProfile(line, heightAt, halfW, lift) {
+  const pts = densify(line, 6);
+  const s = [0];
+  for (let i = 1; i < pts.length; i++) s.push(s[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const L = s[s.length - 1];
+  const left = offsetLine(pts, halfW);
+  const right = offsetLine(pts, -halfW);
+  const need = pts.map((p, i) => Math.max(heightAt(p[0], p[1]), heightAt(left[i][0], left[i][1]), heightAt(right[i][0], right[i][1])));
+  const y = need.map((h, i) => {
+    const r = Math.min(SMOOTH_R, s[i], L - s[i]);
+    if (r <= 0) return h + lift;
+    let sum = 0;
+    let wsum = 0;
+    for (let j = i; j >= 0 && s[i] - s[j] <= r; j--) {
+      const w = 1 - (s[i] - s[j]) / (r + 1e-6);
+      sum += need[j] * w;
+      wsum += w;
+    }
+    for (let j = i + 1; j < pts.length && s[j] - s[i] <= r; j++) {
+      const w = 1 - (s[j] - s[i]) / (r + 1e-6);
+      sum += need[j] * w;
+      wsum += w;
+    }
+    return Math.max(sum / wsum, h - DIP) + lift;
+  });
+  return { pts, y, at: profileSampler(pts, y, halfW + 6) };
+}
+
+/**
+ * Height at (e, n) from per-vertex heights along a polyline: linear along the nearest segment.
+ * Callers mostly walk the line in order, so segments near the last hit are tried first; a full
+ * scan runs only when nothing within `near` meters is found there.
+ */
+function profileSampler(pts, ys, near) {
+  const n1 = pts.length - 1;
+  if (n1 < 1) return () => ys[0];
+  const near2 = near * near;
+  let last = 0;
+  const seg = (i, e, n) => {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len2 = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((e - a[0]) * dx + (n - a[1]) * dy) / len2));
+    return [(e - a[0] - dx * t) ** 2 + (n - a[1] - dy * t) ** 2, t];
+  };
+  return (e, n) => {
+    let best = Infinity;
+    let bi = 0;
+    let bt = 0;
+    const scan = (from, to) => {
+      for (let i = Math.max(0, from); i < Math.min(n1, to); i++) {
+        const [d, t] = seg(i, e, n);
+        if (d < best) [best, bi, bt] = [d, i, t];
+      }
+    };
+    scan(last - 3, last + 4);
+    if (best > near2) scan(0, n1);
+    last = bi;
+    return ys[bi] + (ys[bi + 1] - ys[bi]) * bt;
+  };
 }
 
 /** Deck underside + parapets (both sides, double-faced). */
@@ -543,7 +602,7 @@ export function placeParkingLots(aisles, occ, markings, yAt, addCar, budget) {
  * lane is added just outside the carriageway, so the drivable width doesn't change. Bays are
  * skipped at junctions (other roads), crossings, stops, buildings and anything else on the kerb.
  */
-export function placeKerbParking(roads, occ, surface, markings, roadY, markY, roadColor, addCar, budget) {
+export function placeKerbParking(roads, occ, surface, markings, roadColor, addCar, budget) {
   let cars = 0;
   for (const r of roads) {
     if (!KERB_ROADS.has(r.cls) || r.bridge || r.width < 6 || hash01(r.seed + 23) > 0.75) continue;
@@ -562,12 +621,14 @@ export function placeKerbParking(roads, occ, surface, markings, roadY, markY, ro
         if (occ.nearPoint(c, BAY_L / 2) || !occ.carFits(c, dir)) return;
         if (!occ.nearBuilding(at(0, inner + BAY_W + 2), KERB_BUILT_UP)) return; // only in built-up streets, not country roads
         const quad = [at(-BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + BAY_W)];
-        flatPoly(surface, quad, roadY, roadColor);
+        // The bay continues the street's level cross-section.
+        const markY = (e, n) => r.yAt(e, n) + 0.03;
+        flatPoly(surface, quad, r.yAt, roadColor);
         thinLine(markings, at(-BAY_L / 2, inner), at(-BAY_L / 2, inner + BAY_W), markY);
         thinLine(markings, at(-BAY_L / 2 + 0.05, inner + BAY_W - 0.07), at(BAY_L / 2 - 0.05, inner + BAY_W - 0.07), markY);
         occ.addCar(c, dir);
         if (cars < budget && hash01(c[0] * 2.1 - c[1] * 5.9) < OCCUPIED) {
-          addCar(c, dir);
+          addCar(c, dir, r.yAt);
           cars++;
         }
       });
