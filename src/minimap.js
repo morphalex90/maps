@@ -135,6 +135,12 @@ export class Minimap {
     ctx.fill();
     ctx.fillStyle = '#fff';
     ctx.font = `700 ${Math.round(10 * dpr)}px system-ui, sans-serif`;
-    ctx.fillText('N', nx, ny + 0.5 * dpr);
+    // Center on the glyph's actual ink bounds; 'middle' baseline centers the em box, so caps sit low.
+    ctx.textBaseline = 'alphabetic';
+    const m = ctx.measureText('N');
+    const gx = nx + (m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2;
+    const gy = ny + (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    ctx.fillText('N', gx, gy);
+    ctx.textBaseline = 'middle';
   }
 }
