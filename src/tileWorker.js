@@ -65,8 +65,9 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const markings = new Mesher();
   const areas = new Mesher();
   const collision = [];
-  const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth
+  const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth, line id
   const surfaces = []; // road segments on the ground, same layout (smoothed road height)
+  let lineId = 0; // groups the car's deck segments by road line
   const map = { buildings: [], roads: [], areas: [] }; // minimap primitives
   const named = []; // { name, width, foot, pts }
   const occ = new Occupancy();
@@ -145,6 +146,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
 
     for (const raw of lines(f, E, toLocal)) {
       const pts = densify(raw, 6);
+      lineId++;
       let road = null;
       const profile = bridge ? bridgeProfile(pts, heightAt, lyr, lift) : null;
       const ground = profile ? null : roadProfile(pts, heightAt, width / 2, lift);
@@ -154,7 +156,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         const gy = ground.y;
         for (let i = 0; i < ground.pts.length - 1; i++) {
           const [a, b] = [ground.pts[i], ground.pts[i + 1]];
-          surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2);
+          surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2, lineId);
         }
       }
 
@@ -180,7 +182,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
         for (let i = 0; i < pts.length - 1; i++) {
           const [ax, an] = pts[i];
           const [bx, bn] = pts[i + 1];
-          bridges.push(ax, -an, deck[i] - lift, bx, -bn, deck[i + 1] - lift, width / 2);
+          bridges.push(ax, -an, deck[i] - lift, bx, -bn, deck[i + 1] - lift, width / 2, lineId);
           since += Math.hypot(bx - ax, bn - an);
           const clear = deck[i] - ground[i];
           if (since >= 22 && clear > 3 && i > 1 && i < pts.length - 3) {

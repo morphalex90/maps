@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { makeProjection, closestOnSegment } from './geo.js';
 import { SegmentGrid } from './grid.js';
+
+const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
 import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
 import { buildSignMeshes, buildShopSigns } from './signs.js';
 import { buildProps } from './props.js';
@@ -176,15 +178,15 @@ export class World {
     // Bridge decks: the car drives on them instead of the terrain below.
     const bridgeGrid = new SegmentGrid(16);
     const b = r.bridges;
-    for (let i = 0; i < b.length; i += 7) {
-      bridgeGrid.add(b[i], b[i + 1], b[i + 3], b[i + 4], { ya: b[i + 2], yb: b[i + 5], halfW: b[i + 6] });
+    for (let i = 0; i < b.length; i += 8) {
+      bridgeGrid.add(b[i], b[i + 1], b[i + 3], b[i + 4], { ya: b[i + 2], yb: b[i + 5], halfW: b[i + 6], id: b[i + 7] });
     }
 
     // Roads on the ground: smoothed and level across, so the car follows them, not the raw terrain.
     const surfaceGrid = new SegmentGrid(16);
     const sf = r.surfaces;
-    for (let i = 0; i < sf.length; i += 7) {
-      surfaceGrid.add(sf[i], sf[i + 1], sf[i + 3], sf[i + 4], { ya: sf[i + 2], yb: sf[i + 5], halfW: sf[i + 6] });
+    for (let i = 0; i < sf.length; i += 8) {
+      surfaceGrid.add(sf[i], sf[i + 1], sf[i + 3], sf[i + 4], { ya: sf[i + 2], yb: sf[i + 5], halfW: sf[i + 6], id: sf[i + 7] });
     }
 
     const buildingGrid = new SegmentGrid(16);
@@ -249,32 +251,44 @@ export class World {
   /**
    * Surface the car drives on: a road's smoothed surface (else the terrain), or a bridge deck when
    * the car is on (or just below) it. currentY lets the car pass under bridges instead of popping
-   * up onto them.
+   * up onto them. Continuous: past its edge a road eases into the terrain over EDGE_BLEND meters,
+   * and overlapping roads take the highest, so the car never meets a step between surfaces.
    */
   groundAt(x, z, currentY = Infinity) {
+    const terrain = this.heightAt(x, z);
     let road = -Infinity;
-    this.#decksAt('surfaceGrid', x, z, (deck) => {
-      if (deck > road && deck <= currentY + 1.2) road = deck;
+    this.#decksAt('surfaceGrid', x, z, (deck, d, halfW) => {
+      if (d > halfW + EDGE_BLEND) return;
+      const t = Math.max(0, d - halfW) / EDGE_BLEND;
+      const y = deck + (terrain - deck) * t;
+      if (y > road && y <= currentY + 1.2) road = y;
     });
-    let y = road > -Infinity ? road : this.heightAt(x, z);
-    this.#decksAt('bridgeGrid', x, z, (deck) => {
-      if (deck > y && deck <= currentY + 1.2) y = deck;
+    let y = road > -Infinity ? road : terrain;
+    this.#decksAt('bridgeGrid', x, z, (deck, d, halfW) => {
+      if (d <= halfW && deck > y && deck <= currentY + 1.2) y = deck;
     });
     return y;
   }
 
-  /** Height of every deck segment (bridge or road) whose width covers x/z. */
+  /**
+   * Every deck line (bridge or road) near x/z: fn(height there, distance, halfWidth). Each line
+   * reports only its nearest segment: a neighbouring segment's clamped end must not count, or the
+   * next vertex's height would apply up to halfW before it (a step at every vertex on a slope).
+   */
   #decksAt(grid, x, z, fn) {
     for (const c of this.chunks.values()) {
+      const near = new Map(); // line id -> [distance, height, halfW]
       c[grid]?.query(x, z, 12, (seg) => {
-        const { ya, yb, halfW } = seg.data;
+        const { ya, yb, halfW, id } = seg.data;
         const dx = seg.bx - seg.ax;
         const dz = seg.bz - seg.az;
         const len2 = dx * dx + dz * dz;
         const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - seg.ax) * dx + (z - seg.az) * dz) / len2)) : 0;
-        if (Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t)) > halfW) return;
-        fn(ya + (yb - ya) * t);
+        const d = Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t));
+        const prev = near.get(id);
+        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW]);
       });
+      for (const [d, y, halfW] of near.values()) fn(y, d, halfW);
     }
   }
 
