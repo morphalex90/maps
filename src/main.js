@@ -66,10 +66,10 @@ addEventListener('keyup', onKey(false));
 
 async function start() {
   deleteLegacyCaches();
-  // Location via URL: ?lat=41.8902&lon=12.4922  (default: Rome, Colosseum)
+  // Location via URL: ?lat=44.4938&lon=11.3426  (default: Bologna, Piazza Maggiore)
   const q = new URLSearchParams(location.search);
-  const lat = parseFloat(q.get('lat') ?? '41.8902');
-  const lon = parseFloat(q.get('lon') ?? '12.4922');
+  const lat = parseFloat(q.get('lat') ?? '44.4938');
+  const lon = parseFloat(q.get('lon') ?? '11.3426');
   const status = (msg) => ($('loading').textContent = msg);
   initSearch($('search'), { lat, lon });
 
