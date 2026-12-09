@@ -10,6 +10,7 @@ export const MARK = {
   ballast: new Color('#857b6e'),
   sleeper: new Color('#5b4e42'),
   concrete: new Color('#a9a6a0'),
+  retaining: new Color('#8e877b'),
 };
 
 const MAJOR = new Set(['motorway', 'trunk', 'primary', 'secondary']);
@@ -72,6 +73,55 @@ function strokeLine(m, pts, offset, width, yAt, color, dash = null) {
   for (const piece of dash ? cutDashes(center, dash[0], dash[1]) : [center]) {
     if (piece.length >= 2) addRibbon(m, piece, width, yAt, color);
   }
+}
+
+const SKIRT_MIN = 0.12; // meters of gap above the terrain before a retaining wall is drawn
+const SKIRT_SINK = 0.6; // the wall's foot goes this far into the ground (hides terrain-mesh error)
+
+/**
+ * Retaining wall below a surface edge, facing right of travel along `edge`: from top(e, n) down
+ * into the terrain. Only where the surface stands above the ground (the downhill side of a road
+ * cut into a slope), so roads, kerb bays and the cars on them never hang over thin air.
+ */
+function addSkirt(m, edge, top, heightAt) {
+  for (let i = 0; i < edge.length - 1; i++) {
+    const a = edge[i];
+    const b = edge[i + 1];
+    const ta = top(a[0], a[1]) - 0.02;
+    const tb = top(b[0], b[1]) - 0.02;
+    const ga = heightAt(a[0], a[1]);
+    const gb = heightAt(b[0], b[1]);
+    if (ta - ga < SKIRT_MIN && tb - gb < SKIRT_MIN) continue;
+    const ba = Math.min(ta, ga - SKIRT_SINK);
+    const bb = Math.min(tb, gb - SKIRT_SINK);
+    const c = MARK.retaining;
+    m.vert(a[0], ba, a[1], 0, 0, c);
+    m.vert(b[0], bb, b[1], 0, 0, c);
+    m.vert(b[0], tb, b[1], 0, 0, c);
+    m.vert(a[0], ba, a[1], 0, 0, c);
+    m.vert(b[0], tb, b[1], 0, 0, c);
+    m.vert(a[0], ta, a[1], 0, 0, c);
+  }
+}
+
+/** Retaining walls along both edges of a ground road/path/track of the given width. */
+export function addRoadSkirts(m, line, width, yAt, heightAt) {
+  const pts = densify(line, 6);
+  if (pts.length < 2) return;
+  addSkirt(m, offsetLine(pts, -width / 2), yAt, heightAt); // right edge, faces right
+  addSkirt(m, offsetLine(pts, width / 2).reverse(), yAt, heightAt); // left edge, walked backwards
+}
+
+/** Retaining walls round a flat polygon (any winding), each facing outwards. */
+function addPolySkirt(m, poly, yAt, heightAt) {
+  let area = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    area += a[0] * b[1] - b[0] * a[1];
+  }
+  const ring = area > 0 ? [...poly, poly[0]] : [...poly, poly[0]].reverse(); // CCW: outside is on the right
+  addSkirt(m, ring, yAt, heightAt);
 }
 
 /** Upward-facing flat triangle(s) from [east, north] points. */
@@ -602,7 +652,7 @@ export function placeParkingLots(aisles, occ, markings, yAt, addCar, budget) {
  * lane is added just outside the carriageway, so the drivable width doesn't change. Bays are
  * skipped at junctions (other roads), crossings, stops, buildings and anything else on the kerb.
  */
-export function placeKerbParking(roads, occ, surface, markings, roadColor, addCar, budget) {
+export function placeKerbParking(roads, occ, surface, markings, roadColor, addCar, budget, heightAt) {
   let cars = 0;
   for (const r of roads) {
     if (!KERB_ROADS.has(r.cls) || r.bridge || r.width < 6 || hash01(r.seed + 23) > 0.75) continue;
@@ -617,6 +667,8 @@ export function placeKerbParking(roads, occ, surface, markings, roadColor, addCa
         // The whole bay (corners + centre) must be clear of buildings and other roads.
         const probes = [c, at(-BAY_L / 2, inner + BAY_W), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + 0.3), at(BAY_L / 2, inner + 0.3)];
         if (probes.some((q) => occ.inBuilding(q)) || probes.slice(1).some((q) => occ.onRoad(q, 0.2, r))) return;
+        // Uphill side of a road cut into a slope: the ground rises over the bay (no room to park).
+        if (probes.slice(1, 3).some((q) => heightAt(q[0], q[1]) > r.yAt(q[0], q[1]) + 0.05)) return;
         const dir = side > 0 ? d : [-d[0], -d[1]]; // parked with the traffic on that side
         if (occ.nearPoint(c, BAY_L / 2) || !occ.carFits(c, dir)) return;
         if (!occ.nearBuilding(at(0, inner + BAY_W + 2), KERB_BUILT_UP)) return; // only in built-up streets, not country roads
@@ -624,6 +676,7 @@ export function placeKerbParking(roads, occ, surface, markings, roadColor, addCa
         // The bay continues the street's level cross-section.
         const markY = (e, n) => r.yAt(e, n) + 0.03;
         flatPoly(surface, quad, r.yAt, roadColor);
+        addPolySkirt(surface, quad, r.yAt, heightAt); // on the downhill side the bay stands on a wall
         thinLine(markings, at(-BAY_L / 2, inner), at(-BAY_L / 2, inner + BAY_W), markY);
         thinLine(markings, at(-BAY_L / 2 + 0.05, inner + BAY_W - 0.07), at(BAY_L / 2 - 0.05, inner + BAY_W - 0.07), markY);
         occ.addCar(c, dir);

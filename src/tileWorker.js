@@ -10,7 +10,7 @@ import { PALETTES, POI_KIND, INDUSTRIAL_LANDUSE, COMMERCIAL_LANDUSE, classify, o
 import { placeSigns } from './signPlacement.js';
 import { fetchHeightmap, makeHeightSampler, buildTerrainMesh } from './terrain.js';
 import {
-  Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure, roadProfile,
+  Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure, roadProfile, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
 
@@ -160,6 +160,8 @@ async function buildTile({ z, x, y, buffer, origin }) {
         }
       }
 
+      // Ground lines are level across their width: where the slope falls away, a retaining wall.
+      if (ground) addRoadSkirts(roads, ground.pts, width, ground.at, heightAt);
       if (rail) {
         addTrack(roads, pts, yAt, subclass !== 'tram'); // trams run embedded in the street
       } else {
@@ -195,10 +197,16 @@ async function buildTile({ z, x, y, buffer, origin }) {
       if (!bridge) occ.addRoad(pts, width / 2, foot ? null : { width, bridge, road });
 
       if (!foot && !rail && !bridge && !NO_SPAWN.has(cls)) {
-        for (const p of pts) {
+        pts.forEach((p, i) => {
           const d = Math.hypot(p[0], p[1]);
-          if (!spawn || d < spawn.d) spawn = { x: p[0], z: -p[1], d };
-        }
+          if (spawn && d >= spawn.d) return;
+          // Face along the road (the way closer to north), not into a kerb or wall.
+          const a = pts[Math.max(0, i - 1)];
+          const b = pts[Math.min(pts.length - 1, i + 1)];
+          let heading = Math.atan2(b[0] - a[0], -(b[1] - a[1])); // car forward = (sin h, cos h) in x/z
+          if (Math.cos(heading - Math.PI) < 0) heading += Math.PI;
+          spawn = { x: p[0], z: -p[1], d, heading };
+        });
       }
     }
   });
@@ -438,7 +446,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
   };
   const markY = lifted(LIFT.road + 0.03);
   let parked = placeParkingLots(aisles, occ, markings, markY, addCar, MAX_PARKED);
-  parked += placeKerbParking(carRoads, occ, roads, markings, COLORS.road, addCar, MAX_PARKED - parked);
+  parked += placeKerbParking(carRoads, occ, roads, markings, COLORS.road, addCar, MAX_PARKED - parked, heightAt);
 
   placeLamps(carRoads, occ, addProp, MAX_LAMPS);
   placeAvenueTrees(carRoads, occ, addProp, MAX_TREES / 3);

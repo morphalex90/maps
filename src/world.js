@@ -62,15 +62,18 @@ export class World {
 
     let best = null;
     for (const c of this.chunks.values()) if (c.spawn && (!best || c.spawn.d < best.d)) best = c.spawn;
-    this.spawn = best ? { x: best.x, z: best.z } : { x: 0, z: 0 };
+    this.spawn = best ? { x: best.x, z: best.z, heading: best.heading } : { x: 0, z: 0 };
     this.update(this.spawn.x, this.spawn.z);
   }
 
   /** Call periodically with the car position: streams tiles in and out. */
   update(x, z) {
-    // Fallback ground far below the terrain, only visible where tiles haven't loaded yet.
+    // Fallback ground below every loaded tile's terrain (in hills a valley can drop far below the
+    // car), only visible where tiles haven't loaded yet.
     this.lastHeight = this.heightAt(x, z);
-    this.ground.position.set(x, this.lastHeight - 40, z);
+    let floor = this.lastHeight;
+    for (const c of this.chunks.values()) if (c.minHeight !== undefined) floor = Math.min(floor, c.minHeight);
+    this.ground.position.set(x, floor - 40, z);
     for (const k of this.tilesNear(x, z, LOAD_DIST)) {
       if (!this.chunks.has(k)) this.load(k).catch((err) => console.warn(`Tile ${k} failed:`, err));
     }
@@ -206,6 +209,7 @@ export class World {
       bridgeGrid,
       surfaceGrid,
       heightAt,
+      minHeight: r.heightmap ? r.heightmap.reduce((m, h) => Math.min(m, h), Infinity) : undefined,
       buildingGrid,
       roadGrid,
       bounds: r.bounds,
