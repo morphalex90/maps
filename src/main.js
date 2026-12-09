@@ -3,6 +3,7 @@ import { World } from './world.js';
 import { Car } from './car.js';
 import { CARS, carById } from './cars.js';
 import { CarAudio } from './audio.js';
+import { Radio } from './radio.js';
 import { Dashboard } from './dashboard.js';
 import { Minimap } from './minimap.js';
 import { StreetLabels } from './labels.js';
@@ -166,10 +167,18 @@ async function start() {
   addEventListener('keydown', (e) => {
     if (typing(e)) return;
     audio.start();
-    if (e.code === 'KeyM') audio.toggleMute();
+    if (e.code === 'KeyM') radio.setMuted(audio.toggleMute());
+  });
+
+  // P toggles the car radio (M mutes it along with the engine).
+  const radio = new Radio();
+  addEventListener('keydown', async (e) => {
+    if (typing(e) || e.code !== 'KeyP' || e.repeat) return;
+    const { title, sub } = await radio.toggle();
+    showToast(title, sub);
   });
   addEventListener('pointerdown', () => audio.start());
-  if (import.meta.env.DEV) window.game.audio = audio;
+  if (import.meta.env.DEV) Object.assign(window.game, { audio, radio });
 
   // Orbit camera: drag (mouse or touch) to circle the car, wheel to zoom, double-click to reset.
   // The view eases back behind the car once it's moving and you've let go for a moment.
