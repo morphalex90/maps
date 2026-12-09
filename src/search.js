@@ -1,7 +1,11 @@
 // Address search with autocomplete, powered by Photon (komoot), an OSM-based geocoder
 // designed for search-as-you-type. Picking a result reloads the game at ?lat=&lon=.
+// If Photon is slow or down, pressing Enter falls back to Nominatim. Nominatim's usage
+// policy forbids autocomplete, so it is only ever queried on an explicit Enter.
 
 const PHOTON = 'https://photon.komoot.io/api/';
+const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
+const TIMEOUT_MS = 5000;
 const DEBOUNCE_MS = 300;
 const MIN_CHARS = 3;
 const LIMIT = 8;
@@ -14,8 +18,10 @@ export function initSearch(root, { lat, lon }) {
   const list = root.querySelector('ul');
   let results = [];
   let active = -1;
+  let resultsQuery = ''; // query the current `results` belong to
   let timer = 0;
   let controller = null;
+  const cache = new Map(); // `${provider}|${q}` -> results
 
   const close = () => {
     list.hidden = true;
@@ -45,28 +51,45 @@ export function initSearch(root, { lat, lon }) {
     location.search = params.toString(); // reloads the game at the new place
   };
 
-  const search = async (q) => {
+  const message = (text) => {
+    results = [];
+    resultsQuery = '';
+    active = -1;
+    list.replaceChildren(Object.assign(document.createElement('li'), { className: 'empty', textContent: text }));
+    list.hidden = false;
+  };
+
+  const show = (q, rs) => {
+    if (!rs.length) return message('No results');
+    results = rs;
+    resultsQuery = q;
+    active = 0;
+    render();
+  };
+
+  // provider: 'photon' (autocomplete) or 'nominatim' (Enter-only fallback).
+  const search = async (q, provider = 'photon') => {
     controller?.abort();
-    controller = new AbortController();
-    // Bias results toward the current map location.
-    const url = `${PHOTON}?${new URLSearchParams({ q, limit: LIMIT, lat, lon, lang: LANG })}`;
+    const key = `${provider}|${q}`;
+    if (cache.has(key)) return show(q, cache.get(key));
+
+    const ctrl = (controller = new AbortController());
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, TIMEOUT_MS);
+    if (provider === 'nominatim') message('Searching…');
     try {
-      const res = await fetch(url, { signal: controller.signal });
-      if (!res.ok) throw new Error(`Search error ${res.status}`);
-      const json = await res.json();
-      const seen = new Set();
-      results = (json.features ?? []).map(toResult).filter((r) => {
-        const key = `${r.title}|${r.subtitle}`;
-        return !seen.has(key) && seen.add(key);
-      });
-      active = results.length ? 0 : -1;
-      render();
+      const rs = dedupe(provider === 'photon' ? await fetchPhoton(q, lat, lon, ctrl.signal) : await fetchNominatim(q, ctrl.signal));
+      cache.set(key, rs);
+      if (input.value.trim() === q) show(q, rs);
     } catch (err) {
-      if (err.name !== 'AbortError') {
-        results = [];
-        list.replaceChildren(Object.assign(document.createElement('li'), { className: 'empty', textContent: 'Search unavailable, try again' }));
-        list.hidden = false;
+      if (err.name !== 'AbortError' || timedOut) {
+        message(provider === 'photon' ? 'Search slow — press Enter to search' : 'Search unavailable, try again');
       }
+    } finally {
+      clearTimeout(timeout);
     }
   };
 
@@ -88,8 +111,13 @@ export function initSearch(root, { lat, lon }) {
       if (!results.length) return;
       active = (active + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
       render();
-    } else if (e.key === 'Enter' && results[active]) {
-      go(results[active]);
+    } else if (e.key === 'Enter') {
+      const q = input.value.trim();
+      if (results[active] && resultsQuery === q) go(results[active]);
+      else if (q.length >= MIN_CHARS) {
+        clearTimeout(timer);
+        search(q, 'nominatim');
+      }
     } else if (e.key === 'Escape') {
       close();
       input.blur(); // hand the keyboard back to the game
@@ -107,6 +135,45 @@ export function initSearch(root, { lat, lon }) {
       input.select();
     }
   });
+}
+
+async function fetchJSON(url, signal) {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`Search error ${res.status}`);
+  return res.json();
+}
+
+async function fetchPhoton(q, lat, lon, signal) {
+  // Bias results toward the current map location.
+  const json = await fetchJSON(`${PHOTON}?${new URLSearchParams({ q, limit: LIMIT, lat, lon, lang: LANG })}`, signal);
+  return (json.features ?? []).map(toResult);
+}
+
+async function fetchNominatim(q, signal) {
+  const params = new URLSearchParams({ q, format: 'jsonv2', addressdetails: 1, limit: LIMIT });
+  if (LANG !== 'default') params.set('accept-language', LANG);
+  const json = await fetchJSON(`${NOMINATIM}?${params}`, signal);
+  return json.map(nominatimToResult);
+}
+
+function dedupe(rs) {
+  const seen = new Set();
+  return rs.filter((r) => {
+    const key = `${r.title}|${r.subtitle}`;
+    return !seen.has(key) && seen.add(key);
+  });
+}
+
+/** Nominatim jsonv2 result -> { title, subtitle, lat, lon }. */
+function nominatimToResult(r) {
+  const a = r.address ?? {};
+  const city = a.city || a.town || a.village || a.hamlet;
+  const street = [a.road, a.house_number].filter(Boolean).join(' ');
+  const title = r.name || street || city || r.display_name || 'Unnamed place';
+  const subtitle = [r.name && street !== title && street, a.postcode, city !== title && city, a.state, a.country]
+    .filter(Boolean)
+    .join(', ');
+  return { title, subtitle, lat: Number(r.lat), lon: Number(r.lon) };
 }
 
 /** Photon GeoJSON feature -> { title, subtitle, lat, lon }. */
