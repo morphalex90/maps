@@ -13,7 +13,7 @@ Open http://localhost:5173 and use the search bar, or pass coordinates:
 http://localhost:5173/?lat=40.7580&lon=-73.9855   # Times Square
 ```
 
-Controls: WASD / arrows drive, Space handbrake, R respawn, +/− minimap zoom, / search.
+Controls: WASD / arrows drive, Space handbrake, Shift/N nitrous, C change car, T traction & stability control, R respawn, +/− minimap zoom, / search.
 
 ## How it works
 

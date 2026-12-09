@@ -130,17 +130,18 @@ async function start() {
   // C cycles through the garage; the choice is remembered.
   const toast = document.getElementById('toast');
   let toastTimer = 0;
-  const showCar = () => {
+  const showToast = (title, text) => {
     toast.innerHTML = '';
     const name = document.createElement('b');
-    name.textContent = car.spec.name;
+    name.textContent = title;
     const blurb = document.createElement('span');
-    blurb.textContent = car.spec.blurb;
+    blurb.textContent = text;
     toast.append(name, blurb);
     toast.classList.add('show');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toast.classList.remove('show'), 2500);
   };
+  const showCar = () => showToast(car.spec.name, car.spec.blurb);
   addEventListener('keydown', (e) => {
     if (typing(e) || e.code !== 'KeyC' || e.repeat) return;
     const next = CARS[(CARS.indexOf(car.spec) + 1) % CARS.length];
@@ -149,6 +150,16 @@ async function start() {
     showCar();
   });
   showCar();
+
+  // T toggles traction + stability control (remembered).
+  const ASSISTS_KEY = 'assists';
+  car.assists = localStorage.getItem(ASSISTS_KEY) !== 'off';
+  addEventListener('keydown', (e) => {
+    if (typing(e) || e.code !== 'KeyT' || e.repeat) return;
+    car.assists = !car.assists;
+    localStorage.setItem(ASSISTS_KEY, car.assists ? 'on' : 'off');
+    showToast(`Traction & stability control ${car.assists ? 'ON' : 'OFF'}`, car.assists ? 'Planted: power and slides are held in check' : 'Wheelspin and power oversteer are yours to catch');
+  });
 
   // Sound starts with the first key press (browsers block audio until the user interacts).
   const audio = new CarAudio();

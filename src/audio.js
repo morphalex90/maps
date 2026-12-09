@@ -99,6 +99,7 @@ export class CarAudio {
     const frontSlide = Math.abs((car.vy + car.spec.CG_FRONT * car.yawRate) * cs - car.vx * sn);
     let slide = Math.max(rearSlide, frontSlide);
     if (car.handbrakeLocked) slide = Math.max(slide, Math.abs(car.vx));
+    if (car.wheelspin) slide = Math.max(slide, 4); // spinning the driven wheels
     const skid = speed > 2 ? Math.max(0, Math.min(1, (slide - 1.2) / 4)) : 0;
     set(this.screech.gain.gain, 0.2 * skid, 0.03);
     set(this.squealGain.gain, 0.035 * skid, 0.03);

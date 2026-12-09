@@ -20,12 +20,27 @@ const MU_SLIDE = 0.75; // locked / sliding wheel
 const TYRE_B_FRONT = 12; // with C = 1.25: peak grip at ~8° of slip
 const TYRE_B_REAR = 15; // ~6.5°
 const TYRE_C = 1.25; // gentle fall-off past the peak (sliding tyres keep ~92% grip)
+const SLIDE_RATIO = 0.8; // a spinning tyre keeps this share of its peak grip
 const ESC_SLIP = 0.07; // rad of rear slip before stability control cuts power
+const ESC_YAW_MARGIN = 0.05; // rad/s of yaw overshoot stability control tolerates...
+const ESC_BETA = 0.1; // ...and rad of body slip against the turn (oversteer)
+const TRACTION_SHARE = 0.85; // share of an axle's grip traction control lets the drive use
 const PEAK_SLIP = 0.04; // rad: steering lock at speed lets the car just reach the grip limit
 const LOW_SPEED = 3; // m/s: slip angles are computed against at least this speed (stability)
+// Low speeds: tyre slip is ill-defined, so up to this speed the car settles (at YAW_RESPONSE per s)
+// on the path of a rolling car: yaw from the steering geometry, rear axle not slipping sideways.
+const LOW_SPEED_BLEND_TO = 9;
+const YAW_RESPONSE = 9;
 
 // Drivetrain (shared); per-car gearing, engine and layout live in cars.js
 const SHIFT_TIME = 0.22; // s without drive torque while shifting
+const LIFT_THROTTLE = 0.05; // below this the engine brakes the car
+const ENGINE_BRAKE_SHARE = 0.18; // engine braking torque as a share of peak torque, scaled by revs
+// Pulling away the clutch slips: launch revs (share of redline at full throttle), share of the
+// wheel-driven revs added on top until it bites, and the flywheel's rev time constant (s).
+const LAUNCH_REV_SHARE = 0.2;
+const CLUTCH_SLIP_SHARE = 0.5;
+const REV_INERTIA = 0.15;
 
 // Resistances and brakes
 const ROLLING = 0.013;
@@ -38,6 +53,7 @@ const STEER_RETURN = 4.5; // rad/s back to centre
 // Suspension (visual body motion)
 const PITCH_PER_G = 0.05; // rad of dive/squat per g
 const ROLL_PER_G = 0.07; // rad of body roll per g
+const MAX_LEAN_G = 1.2; // cornering load the body roll tops out at
 const SPRING = 60;
 const DAMPING = 11;
 
@@ -49,6 +65,7 @@ const NOS_REFILL_DELAY = 1.5; // s after use before it starts refilling
 
 // Collision: two circles along the body (front and rear half)
 const RESTITUTION = 0.25;
+const WALL_FRICTION = 0.3; // Coulomb friction scraping along a wall
 const SUSPENSION_TRAVEL = 0.12; // m the wheels can drop before they leave the road
 
 export class Car {
@@ -78,6 +95,9 @@ export class Car {
   nosActive = false;
   nosIdle = 0; // s since NOS was last used
   handbrakeLocked = false;
+  assists = true; // traction + stability control
+  wheelspin = false; // a driven axle past its grip (assists off)
+  pedal = 0; // throttle the driver asks for (before smoothing)
   vz = 0; // vertical speed (m/s, world up)
   airborne = false; // beyond suspension travel: no tyre grip
   flying = false;
@@ -167,6 +187,8 @@ export class Car {
     this.nos = 1;
     this.nosActive = false;
     this.spool = 0;
+    this.ax = this.ay = 0;
+    this.wheelspin = false;
     this.vz = 0;
     this.airborne = false;
     this.flying = false;
@@ -228,13 +250,14 @@ export class Car {
     const { vx, vy, yawRate: r } = this;
     const speed = Math.hypot(vx, vy);
 
-    // --- Axle loads with longitudinal weight transfer (from last step's acceleration) ---
+    // --- Axle loads: static split, downforce, longitudinal weight transfer (smoothed acceleration) ---
     const transfer = (S.MASS * this.ax * S.CG_HEIGHT) / S.WHEELBASE;
+    const downforce = S.LIFT * speed * speed;
     // In the air the tyres carry no load: no grip, drive, brakes or steering.
     const onGround = !this.airborne;
     const contact = onGround ? 1 : 0;
-    const loadF = contact * Math.max(0, (S.MASS * G * S.CG_REAR) / S.WHEELBASE - transfer);
-    const loadR = contact * Math.max(0, (S.MASS * G * S.CG_FRONT) / S.WHEELBASE + transfer);
+    const loadF = contact * Math.max(0, (S.MASS * G * S.CG_REAR) / S.WHEELBASE - transfer + downforce * 0.45);
+    const loadR = contact * Math.max(0, (S.MASS * G * S.CG_FRONT) / S.WHEELBASE + transfer + downforce * 0.55);
 
     // --- Longitudinal forces ---
     const dir = Math.abs(vx) > 0.05 ? Math.sign(vx) : 0;
@@ -246,28 +269,29 @@ export class Car {
     } else if ((this.nosIdle += h) > NOS_REFILL_DELAY) {
       this.nos = Math.min(1, this.nos + h / NOS_REFILL);
     }
-    // Full-time AWD: torque split front/rear, each axle held just under its grip (traction control);
-    // stability control eases the power when the rear starts to slide (off with the handbrake).
+    // Drive split front/rear. With the assists on, traction control holds each axle just under its
+    // grip and stability control eases the power when the rear starts to slide (not on the
+    // handbrake); with them off, demand past the grip spins the tyres.
     const drive = this.driveForce(vx, h);
     const rearSlip = Math.abs(Math.atan2(vy - S.CG_REAR * r, Math.max(Math.abs(vx), LOW_SPEED)));
     let esc = 1;
-    if (!input.handbrake && rearSlip > ESC_SLIP) esc = Math.max(0.2, 1 - (rearSlip - ESC_SLIP) * 8);
-    const clamp = (f, lim) => Math.max(-lim, Math.min(lim, f));
-    // Torque the front can't use goes rearwards and vice versa (viscous coupling), within grip.
-    const limF = S.MU_FRONT * loadF * 0.85 * esc;
-    const limR = S.MU_REAR * loadR * 0.85 * esc;
-    let driveF;
-    let driveR;
-    if (S.FRONT_SPLIT >= 1) {
-      driveF = clamp(drive, limF); // front-wheel drive
-      driveR = 0;
-    } else if (S.FRONT_SPLIT <= 0) {
-      driveF = 0; // rear-wheel drive
-      driveR = clamp(drive, limR);
-    } else {
-      driveF = clamp(drive * S.FRONT_SPLIT, limF);
-      driveR = clamp(drive - driveF, limR);
-      driveF = clamp(drive - driveR, limF);
+    if (this.assists && !input.handbrake && rearSlip > ESC_SLIP) esc = Math.max(0.2, 1 - (rearSlip - ESC_SLIP) * 8);
+    const gripF = S.MU_FRONT * loadF;
+    const gripR = S.MU_REAR * loadR;
+    let driveF = drive * S.FRONT_SPLIT;
+    let driveR = drive - driveF;
+    if (S.FRONT_SPLIT > 0 && S.FRONT_SPLIT < 1) {
+      // AWD centre coupling: torque one axle can't use goes to the other.
+      const excess = (f, lim) => (Math.abs(f) > lim ? f - Math.sign(f) * lim : 0);
+      const spareF = excess(driveF, gripF);
+      const spareR = excess(driveR, gripR);
+      driveF += spareR - spareF;
+      driveR += spareF - spareR;
+    }
+    if (this.assists) {
+      const clamp = (f, lim) => Math.max(-lim, Math.min(lim, f));
+      driveF = clamp(driveF, gripF * TRACTION_SHARE * esc);
+      driveR = clamp(driveR, gripR * TRACTION_SHARE * esc);
     }
     // Brakes oppose motion; ABS keeps each axle just below its grip limit so the car still steers.
     let brakeF = this.brake * S.BRAKE_FORCE * S.BRAKE_FRONT;
@@ -284,13 +308,16 @@ export class Car {
     let fxF = driveF - dir * brakeF;
     let fxR = driveR - dir * brakeR;
 
-    // --- Tyre lateral forces (in each wheel's frame) ---
+    // --- Tyre forces (in each wheel's frame) ---
+    // Demand past the grip spins the tyre: it only holds its sliding friction, and the friction
+    // circle leaves less for cornering (power oversteer / understeer).
     const tyre = (vLong, vLat, load, fx, mu, stiffness) => {
       const slip = Math.atan2(vLat, Math.max(Math.abs(vLong), LOW_SPEED));
       const limit = mu * load;
-      const fxClamped = Math.max(-limit, Math.min(limit, fx));
-      const latLimit = Math.sqrt(Math.max(0, limit * limit - fxClamped * fxClamped)); // friction circle
-      return { fy: -latLimit * Math.sin(TYRE_C * Math.atan(stiffness * slip)), fx: fxClamped };
+      const spinning = Math.abs(fx) > limit && limit > 0;
+      const fxT = spinning ? Math.sign(fx) * limit * SLIDE_RATIO : Math.max(-limit, Math.min(limit, fx));
+      const latLimit = Math.sqrt(Math.max(0, limit * limit - fxT * fxT)); // friction circle
+      return { fy: -latLimit * Math.sin(TYRE_C * Math.atan(stiffness * slip)), fx: fxT, spinning };
     };
 
     // Front: wheel velocity rotated into the steered wheel frame.
@@ -307,6 +334,7 @@ export class Car {
     const rvy = vy - S.CG_REAR * r;
     let FxR;
     let FyR;
+    let rearSpinning = false;
     this.handbrakeLocked = !!input.handbrake && Math.abs(vx) > 0.5;
     if (this.handbrakeLocked) {
       const v = Math.hypot(rvx, rvy) || 1;
@@ -320,7 +348,9 @@ export class Car {
       const rear = tyre(rvx * rc + rvy * rs, -rvx * rs + rvy * rc, loadR, fxR, S.MU_REAR, TYRE_B_REAR);
       FxR = rear.fx * rc - rear.fy * rs;
       FyR = rear.fx * rs + rear.fy * rc;
+      rearSpinning = rear.spinning && driveR !== 0;
     }
+    this.wheelspin = rearSpinning || (front.spinning && driveF !== 0);
 
     // --- Resistances and gravity on slopes ---
     const drag = S.DRAG * speed;
@@ -330,20 +360,47 @@ export class Car {
     Fy -= contact * S.MASS * G * Math.sin(this.groundRoll);
 
     // --- Integrate (body frame, so include the rotating-frame terms) ---
-    this.ax = Fx / S.MASS;
-    this.ay = Fy / S.MASS;
-    let nvx = vx + (this.ax + r * vy) * h;
-    let nvy = vy + (this.ay - r * vx) * h;
+    const accelX = Fx / S.MASS;
+    const accelY = Fy / S.MASS;
+    let nvx = vx + (accelX + r * vy) * h;
+    let nvy = vy + (accelY - r * vx) * h;
     let nr = r + ((S.CG_FRONT * FyF - S.CG_REAR * FyR) / S.INERTIA) * h;
     if (!onGround) nr *= Math.exp(-0.3 * h); // a spinning car keeps spinning in the air (slight air damping)
 
-    // Parking speeds: tyre slip is ill-defined, so blend to rolling without sliding.
-    const kin = Math.min(1, Math.abs(nvx) / LOW_SPEED);
-    if (kin < 1 && !input.handbrake && onGround) {
-      const rKin = (nvx * Math.tan(this.steer)) / S.WHEELBASE;
-      nr = nr * kin + rKin * (1 - kin);
-      nvy *= kin;
+    // Stability control also brakes single wheels to pull the car back when it rotates faster than
+    // the steering asks for (or than the tyres can carry), or the tail swings out against the turn.
+    const v = Math.abs(nvx);
+    const muLat = Math.min(S.MU_FRONT, S.MU_REAR) * (G + downforce / S.MASS);
+    if (this.assists && !input.handbrake && onGround && v > LOW_SPEED) {
+      const reachable = muLat / v;
+      const asked = Math.max(-reachable, Math.min(reachable, (nvx * Math.tan(this.steer)) / S.WHEELBASE));
+      const overshoot = Math.abs(nr) - Math.abs(asked) - ESC_YAW_MARGIN;
+      const beta = Math.atan2(nvy, v);
+      const betaExcess = beta * nr < 0 ? Math.abs(beta) - ESC_BETA : 0;
+      const correction = Math.max(0, overshoot) + Math.max(0, betaExcess) * 2;
+      if (correction > 0) nr -= Math.sign(nr) * Math.min(Math.abs(nr), correction * Math.min(1, 12 * h));
     }
+
+    // Low speeds: settle on a rolling car's path (yaw from the steering geometry, capped by grip; the
+    // rear axle not slipping sideways, so the CG drifts out by CG_REAR · yaw). Fully at parking
+    // speeds, fading out by LOW_SPEED_BLEND_TO. Not on the handbrake or while spinning the wheels,
+    // so slides and doughnuts still work.
+    if (!input.handbrake && onGround) {
+      const parking = 1 - Math.min(1, v / LOW_SPEED);
+      const fade = this.wheelspin ? 0 : Math.max(0, Math.min(1, (LOW_SPEED_BLEND_TO - v) / (LOW_SPEED_BLEND_TO - LOW_SPEED)));
+      const k = Math.max(parking, fade * (1 - Math.exp(-YAW_RESPONSE * h)));
+      if (k > 0) {
+        const rMax = muLat / Math.max(v, 1);
+        const rRoll = Math.max(-rMax, Math.min(rMax, (nvx * (Math.tan(this.steer) - Math.tan(this.rearSteer))) / S.WHEELBASE));
+        nr += (rRoll - nr) * k;
+        nvy += (S.CG_REAR * rRoll - nvy) * k;
+      }
+    }
+
+    // Low-passed accelerations feed load transfer and body motion, so they can't ring.
+    const smoothing = Math.min(1, h * 25);
+    this.ax += (accelX - this.ax) * smoothing;
+    this.ay += (accelY - this.ay) * smoothing;
     // Stopped with no throttle: stay put (the brakes / rolling resistance hold the car).
     if (onGround && Math.abs(nvx) < 0.05 && this.throttle < 0.01 && Math.abs(this.groundPitch) < 0.25) nvx = 0;
 
@@ -437,6 +494,7 @@ export class Car {
     }
     if (!input.forward && !input.back && !moving && this.gear < 0) this.gear = 1;
     const ramp = (cur, target, up, down) => (target > cur ? Math.min(target, cur + up * h) : Math.max(target, cur - down * h));
+    this.pedal = wantThrottle;
     this.throttle = ramp(this.throttle, wantThrottle, 4, 8);
     this.brake = ramp(this.brake, wantBrake, 6, 10);
 
@@ -467,7 +525,10 @@ export class Car {
     // high revs at full throttle; kick-down when flooring it at low revs.
     const up = this.vx >= S.TOP_SPEED - 0.3 ? 3000 : 2400 + (S.UPSHIFT_RPM - 2400) * this.throttle;
     const down = 1300 + (S.DOWNSHIFT_RPM - 1300) * this.throttle;
-    if (this.gear < S.GEARS.length && rpmIn(this.gear) > up) {
+    // Off the throttle (coasting, braking) it holds the gear for engine braking, only stepping up
+    // to spare the limiter.
+    const lifted = !this.pedal && rpmIn(this.gear) < S.REDLINE * 0.92;
+    if (this.gear < S.GEARS.length && !lifted && rpmIn(this.gear) > up) {
       this.gear++;
       this.shiftTimer = SHIFT_TIME;
     } else if (this.gear > 1 && rpmIn(this.gear) < down && rpmIn(this.gear - 1) < S.UPSHIFT_RPM - 600) {
@@ -476,17 +537,27 @@ export class Car {
     }
   }
 
-  /** Engine force at the rear wheels for the current gear and throttle. */
+  /** Engine force at the driven wheels for the current gear and throttle (negative: engine braking). */
   driveForce(vx, h) {
     const S = this.spec;
     // Turbos build boost while the throttle is held, and lose it when lifting.
     this.spool += ((this.throttle * Math.min(1, this.rpm / 3000)) - this.spool) * Math.min(1, h / S.SPOOL_TIME);
     const ratio = (this.gear < 0 ? S.REVERSE_GEAR : S.GEARS[this.gear - 1]) * S.FINAL_DRIVE;
     const wheelRpm = (Math.abs(vx) / S.WHEEL_R) * (60 / (2 * Math.PI));
-    // Pulling away the clutch slips, so the engine revs above road speed until it bites.
-    this.rpm = Math.max(S.IDLE_RPM + this.throttle * 2000, wheelRpm * ratio);
-    if (this.shiftTimer > 0 || this.throttle <= 0) return 0;
-    if (this.rpm >= S.REDLINE) return 0; // rev limiter
+    const rpmFromWheels = wheelRpm * ratio;
+    // Pulling away in first (or reverse) the clutch slips: the engine sits above road speed and
+    // climbs with it until the clutch locks up. The flywheel gives the revs some inertia.
+    const pullingAway = this.gear === 1 || this.gear < 0;
+    const clutchRpm = pullingAway ? S.IDLE_RPM + this.throttle * S.REDLINE * LAUNCH_REV_SHARE + rpmFromWheels * CLUTCH_SLIP_SHARE : S.IDLE_RPM;
+    const target = Math.min(S.REDLINE, Math.max(clutchRpm, rpmFromWheels));
+    this.rpm = target > rpmFromWheels ? Math.max(rpmFromWheels, this.rpm + (target - this.rpm) * Math.min(1, h / REV_INERTIA)) : target;
+    if (this.shiftTimer > 0) return 0;
+    // Off the throttle in a forward gear the engine drags the car (stronger at high revs).
+    if (this.throttle <= LIFT_THROTTLE) {
+      if (Math.abs(vx) < 1 || this.gear < 0) return 0;
+      return (-Math.sign(vx) * S.PEAK_TORQUE * ENGINE_BRAKE_SHARE * (this.rpm / S.REDLINE) * ratio * S.DRIVE_EFF) / S.WHEEL_R;
+    }
+    if (rpmFromWheels >= S.REDLINE) return 0; // rev limiter
     if (this.gear < 0 && -vx > S.TOP_REVERSE) return 0;
     if (vx >= (this.nosActive ? S.NOS_TOP_SPEED : S.TOP_SPEED)) return 0; // speed limiter (NOS overrides it)
     const boost = this.nosActive ? NOS_POWER : 1;
@@ -498,7 +569,7 @@ export class Car {
   /** Sprung body: dives under braking, squats under power, leans in corners. */
   suspension(dt) {
     const targetPitch = (this.ax / G) * PITCH_PER_G; // accelerating: nose up
-    const targetRoll = (-this.ay / G) * ROLL_PER_G; // turning left (ay > 0): body leans right
+    const targetRoll = Math.max(-MAX_LEAN_G, Math.min(MAX_LEAN_G, -this.ay / G)) * ROLL_PER_G; // turning left (ay > 0): body leans right
     const k = Math.min(dt, 0.05);
     this.bodyPitchVel += (SPRING * (targetPitch - this.bodyPitch) - DAMPING * this.bodyPitchVel) * k;
     this.bodyPitch += this.bodyPitchVel * k;
@@ -554,26 +625,40 @@ export class Car {
       p.x += nx * depth;
       p.z += nz * depth;
 
-      // Velocity of this point (world), split into normal and tangential parts.
-      const lever = off; // along the body axis
-      const lat = this.vy + this.yawRate * lever; // yaw adds sideways speed at the ends of the car
-      const wx = sh * this.vx + ch * lat;
-      const wz = ch * this.vx - sh * lat;
-      const vn = wx * nx + wz * nz;
-      if (vn >= 0) continue; // already separating
-      // Impulse along the normal (point mass + rotation about the CG), plus scraping friction.
-      const impulse = -(1 + RESTITUTION) * vn;
-      const ix = nx * impulse;
-      const iz = nz * impulse;
-      const fwd = ix * sh + iz * ch;
-      const left = ix * ch - iz * sh;
-      const share = 0.6; // part of the impulse that changes linear velocity (rest spins the car)
-      this.vx += fwd * share;
-      this.vy += left * share;
-      this.yawRate += ((left * lever) / (S.INERTIA / S.MASS)) * (1 - share) * 0.5;
-      this.vx *= 0.97; // scraping along walls costs speed
-      this.vy *= 0.9;
+      this.wallImpulse(off, nx, nz);
     }
+  }
+
+  /**
+   * Impulse at a contact point `offset` m along the car's axis against a wall with world normal
+   * (nx, nz): cancels the closing speed with a little rebound, Coulomb friction scrapes along the
+   * wall (never reversing the slide), and whatever lands off the centre of mass turns into yaw.
+   */
+  wallImpulse(offset, nx, nz) {
+    const S = this.spec;
+    const sh = Math.sin(this.heading);
+    const ch = Math.cos(this.heading);
+    // Normal and tangent in the body frame (x forward, y left).
+    const nF = nx * sh + nz * ch;
+    const nL = nx * ch - nz * sh;
+    const tF = -nL;
+    const tL = nF;
+    // Velocity of the contact point (yaw adds sideways speed at the ends of the car).
+    const pF = this.vx;
+    const pL = this.vy + this.yawRate * offset;
+    const closing = pF * nF + pL * nL;
+    if (closing >= 0) return; // already separating
+    const normalLever = offset * nL;
+    const jn = (-(1 + RESTITUTION) * closing) / (1 / S.MASS + (normalLever * normalLever) / S.INERTIA);
+    const sliding = pF * tF + pL * tL;
+    const tangentLever = offset * tL;
+    const tangentMass = 1 / (1 / S.MASS + (tangentLever * tangentLever) / S.INERTIA);
+    const jt = -Math.sign(sliding) * Math.min(WALL_FRICTION * jn, Math.abs(sliding) * tangentMass);
+    const iF = nF * jn + tF * jt;
+    const iL = nL * jn + tL * jt;
+    this.vx += iF / S.MASS;
+    this.vy += iL / S.MASS;
+    this.yawRate += (offset * iL) / S.INERTIA;
   }
 
   sync() {

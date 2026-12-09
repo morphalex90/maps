@@ -40,6 +40,7 @@ const RAW = [
     BOOST_SHARE: 0.4,
     SPOOL_TIME: 0.45,
     CD_A: 0.33 * 1.95,
+    LIFT_A: 0.15, // downforce coefficient × area (m²)
     BRAKE_FRONT: 0.7,
     MAX_STEER: 0.55,
     REAR_STEER_MAX: deg(1.5), // active four-wheel steering
@@ -78,6 +79,7 @@ const RAW = [
     BOOST_SHARE: 0.5,
     SPOOL_TIME: 0.6,
     CD_A: 0.34 * 1.95,
+    LIFT_A: 0.2, // downforce coefficient × area (m²)
     BRAKE_FRONT: 0.65,
     MAX_STEER: 0.55,
     REAR_STEER_MAX: deg(1), // Super HICAS
@@ -116,6 +118,7 @@ const RAW = [
     BOOST_SHARE: 0.4,
     SPOOL_TIME: 0.5,
     CD_A: 0.32 * 2.12,
+    LIFT_A: 0.05, // downforce coefficient × area (m²)
     BRAKE_FRONT: 0.72,
     MAX_STEER: 0.6,
     REAR_STEER_MAX: 0,
@@ -131,6 +134,8 @@ function finish(s) {
     ...s,
     WHEELBASE: s.CG_FRONT + s.CG_REAR,
     DRAG: 0.5 * 1.2 * s.CD_A, // ½ρ·Cd·A
+    LIFT: 0.5 * 1.2 * (s.LIFT_A ?? 0), // ½ρ·Cl·A: downforce = LIFT · v²
+    PEAK_TORQUE: Math.max(...s.TORQUE_CURVE.map(([, t]) => t)),
     BRAKE_FORCE: s.MASS * G * 1.3, // more than grip allows: ABS limits it
     HANDBRAKE_FORCE: 0.5 * s.MASS * G,
     TOP_REVERSE: kmh(40),

@@ -180,6 +180,10 @@ export class Dashboard {
     g.font = '600 7px ui-monospace, monospace';
     g.fillStyle = 'rgba(255,255,255,0.45)';
     g.fillText(`ODO ${this.odo.toFixed(1)} km`, cx + 57, cy + 68);
+    if (!car.assists) {
+      g.fillStyle = '#ffb02e'; // traction / stability control off warning
+      g.fillText('TCS OFF', cx + 57, cy + 77);
+    }
 
     // Needle: white, tapered, with a short tail; dark hub on top.
     const a = ang(this.needle);
