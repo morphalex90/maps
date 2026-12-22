@@ -9,6 +9,7 @@ import { Minimap } from './minimap.js';
 import { StreetLabels } from './labels.js';
 import { initSearch } from './search.js';
 import { deleteLegacyCaches } from './cache.js';
+import { initTouch } from './touch.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -64,6 +65,7 @@ const onKey = (down) => (e) => {
 };
 addEventListener('keydown', onKey(true));
 addEventListener('keyup', onKey(false));
+initTouch($('touch'), input);
 
 async function start() {
   deleteLegacyCaches();

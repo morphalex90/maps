@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <title>OSM City</title>
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -42,6 +42,41 @@
       #credit { position: fixed; right: 8px; bottom: 6px; font-size: 11px; background: #fffc; padding: 2px 6px; border-radius: 3px; }
       #credit a { color: #333; }
       #loading { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; font-size: 18px; color: #234; }
+      #touch { display: none; }
+      @media (pointer: coarse) {
+        body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+        #help, #fps { display: none; }
+        #search { top: calc(8px + env(safe-area-inset-top)); }
+        #search input { padding: 8px 12px; font-size: 16px; }
+        #minimap { top: calc(56px + env(safe-area-inset-top)); bottom: auto; left: 10px; width: 110px; height: 110px; border-width: 2px; }
+        #zoom { top: calc(56px + env(safe-area-inset-top)); bottom: auto; left: 128px; }
+        #hud { top: calc(56px + env(safe-area-inset-top)); bottom: auto; right: 10px; }
+        #dash { width: 110px; height: 110px; margin-bottom: 2px; }
+        #street { font-size: 15px; }
+        #altitude, #coords { font-size: 11px; }
+        #credit { left: 50%; right: auto; transform: translateX(-50%); bottom: calc(2px + env(safe-area-inset-bottom)); font-size: 9px; white-space: nowrap; max-width: 96vw; overflow: hidden; text-overflow: ellipsis; }
+        #toast b { font-size: 22px; }
+        #touch { display: block; }
+        #touch button { position: fixed; touch-action: none; -webkit-tap-highlight-color: transparent; border: 2px solid #fffc; background: #23272e99; color: #fff; font: 700 22px/1 system-ui, sans-serif; padding: 0; border-radius: 18px; box-shadow: 0 2px 8px #0005; }
+        #touch button.on { background: #fffc; color: #23272e; }
+        #touch .hold { width: 72px; height: 72px; bottom: calc(22px + env(safe-area-inset-bottom)); }
+        #touch .left { left: calc(14px + env(safe-area-inset-left)); }
+        #touch .right { left: calc(96px + env(safe-area-inset-left)); }
+        #touch .forward { right: calc(14px + env(safe-area-inset-right)); height: 110px; }
+        #touch .back { right: calc(96px + env(safe-area-inset-right)); }
+        #touch .handbrake, #touch .nos { width: 64px; height: 48px; font-size: 15px; bottom: calc(144px + env(safe-area-inset-bottom)); }
+        #touch .handbrake { right: calc(100px + env(safe-area-inset-right)); }
+        #touch .nos { right: calc(18px + env(safe-area-inset-right)); background: #2b6cb0aa; }
+        #touch .actions { position: fixed; display: flex; gap: 8px; }
+        @media (orientation: portrait) { #touch .actions { flex-direction: column-reverse; left: calc(28px + env(safe-area-inset-left)); bottom: calc(112px + env(safe-area-inset-bottom)); } }
+        @media (orientation: landscape) {
+          #touch .handbrake, #touch .nos { right: calc(180px + env(safe-area-inset-right)); }
+          #touch .handbrake { bottom: calc(22px + env(safe-area-inset-bottom)); }
+          #touch .nos { bottom: calc(80px + env(safe-area-inset-bottom)); }
+        }
+        @media (orientation: landscape) { #touch .actions { left: 50%; transform: translateX(-50%); bottom: calc(26px + env(safe-area-inset-bottom)); } }
+        #touch .actions button { position: static; width: 44px; height: 44px; border-radius: 50%; font-size: 18px; }
+      }
     </style>
   </head>
   <body>
@@ -58,6 +93,7 @@
       <button id="zoom-in" tabindex="-1" title="Zoom in (+)">+</button>
       <button id="zoom-out" tabindex="-1" title="Zoom out (−)">−</button>
     </div>
+    <div id="touch"></div>
     <div id="hud"><canvas id="dash"></canvas><div id="street"></div><div id="altitude"></div><div id="coords"></div></div>
     <div id="credit">© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors · tiles <a href="https://openfreemap.org" target="_blank">OpenFreeMap</a> · terrain <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank">AWS Terrain Tiles</a> · search <a href="https://photon.komoot.io" target="_blank">Photon</a></div>
     <script type="module" src="/src/main.js"></script>
