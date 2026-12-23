@@ -26,6 +26,8 @@ const ESC_YAW_MARGIN = 0.05; // rad/s of yaw overshoot stability control tolerat
 const ESC_BETA = 0.1; // ...and rad of body slip against the turn (oversteer)
 const TRACTION_SHARE = 0.85; // share of an axle's grip traction control lets the drive use
 const PEAK_SLIP = 0.04; // rad: steering lock at speed lets the car just reach the grip limit
+const ABS_MAX_LAT = 0.8; // front ABS gives cornering at most this share of grip: brakes keep >= 60%
+const ABS_REAR_MARGIN = 1.15; // rear ABS frees this much more cornering share than the front
 const LOW_SPEED = 3; // m/s: slip angles are computed against at least this speed (stability)
 // Low speeds: tyre slip is ill-defined, so up to this speed the car settles (at YAW_RESPONSE per s)
 // on the path of a rolling car: yaw from the steering geometry, rear axle not slipping sideways.
@@ -293,11 +295,30 @@ export class Car {
       driveF = clamp(driveF, gripF * TRACTION_SHARE * esc);
       driveR = clamp(driveR, gripR * TRACTION_SHARE * esc);
     }
-    // Brakes oppose motion; ABS keeps each axle just below its grip limit so the car still steers.
+    // Brakes oppose motion. ABS keeps each axle under its grip limit and, like real ABS easing off
+    // at peak slip, leaves the share of the friction circle the axle needs for cornering (from its
+    // slip angle), so the car still turns under braking. Straight-line stops keep full strength.
+    const cs = Math.cos(this.steer);
+    const sn = Math.sin(this.steer);
+    const fvx = vx;
+    const fvy = vy + S.CG_FRONT * r;
+    const rvx = vx;
+    const rvy = vy - S.CG_REAR * r;
+    const latUse = (vLong, vLat, B) => {
+      const slip = Math.atan2(vLat, Math.max(Math.abs(vLong), LOW_SPEED));
+      return Math.min(1, Math.abs(Math.sin(TYRE_C * Math.atan(B * slip))));
+    };
+    const latF = Math.min(ABS_MAX_LAT, latUse(fvx * cs + fvy * sn, -fvx * sn + fvy * cs, TYRE_B_FRONT));
+    const rc0 = Math.cos(this.rearSteer);
+    const rs0 = Math.sin(this.rearSteer);
+    // Rear keeps a bigger cornering margin than the front and may give up braking entirely
+    // (EBD-style): under braking the light rear axle would otherwise saturate first and spin the car.
+    const latRaw = latUse(rvx * rc0 + rvy * rs0, -rvx * rs0 + rvy * rc0, TYRE_B_REAR);
+    const latR = Math.min(0.97, ABS_REAR_MARGIN * Math.max(latF, latRaw));
     let brakeF = this.brake * S.BRAKE_FORCE * S.BRAKE_FRONT;
     let brakeR = this.brake * S.BRAKE_FORCE * (1 - S.BRAKE_FRONT);
-    brakeF = Math.min(brakeF, S.MU_FRONT * loadF * 0.97);
-    brakeR = Math.min(brakeR, S.MU_REAR * loadR * 0.97);
+    brakeF = Math.min(brakeF, gripF * 0.97 * Math.sqrt(1 - latF * latF));
+    brakeR = Math.min(brakeR, gripR * 0.97 * Math.sqrt(1 - latR * latR));
     // Don't let brakes reverse the car within one step.
     const stopForce = (Math.abs(vx) * S.MASS) / h;
     const totalBrake = brakeF + brakeR;
@@ -321,17 +342,11 @@ export class Car {
     };
 
     // Front: wheel velocity rotated into the steered wheel frame.
-    const cs = Math.cos(this.steer);
-    const sn = Math.sin(this.steer);
-    const fvx = vx;
-    const fvy = vy + S.CG_FRONT * r;
     const front = tyre(fvx * cs + fvy * sn, -fvx * sn + fvy * cs, loadF, fxF, S.MU_FRONT, TYRE_B_FRONT);
     const FxF = front.fx * cs - front.fy * sn;
     const FyF = front.fx * sn + front.fy * cs;
 
     // Rear: handbrake locks the wheels; a locked tyre slides, its force opposing the patch velocity.
-    const rvx = vx;
-    const rvy = vy - S.CG_REAR * r;
     let FxR;
     let FyR;
     let rearSpinning = false;
