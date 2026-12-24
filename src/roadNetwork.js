@@ -144,11 +144,13 @@ export function crossingLevels(groundLines, bridgeLines) {
 const LEVEL_H = 5.5; // clearance per OSM layer
 const HEADROOM = 5.3; // deck surface above a road or railway it crosses
 const GRADE = { road: 0.07, rail: 0.04, foot: 0.2 }; // steepest climb of a deck above the line between its banks
+const CREST_GRADE = { road: 0.1, rail: 0.06, foot: 0.35 }; // steepest a deck follows the ground below it
 const MAX_RAISE = 3; // meters a landing may be built up so a short overpass clears what it crosses
 const APPROACH = 0.07; // grade of the embankments leading up to raised landings
+const SINK_GRADE = 0.12; // grade at which roads come down to a deck they can't pass below
 const LAYER_BLEND = 40;
 
-const JOIN = 0.8; // meters
+const JOIN = 1.5; // meters
 
 /**
  * Lines ending on another one between two of its vertices (the tiler dropped the one at the junction)
@@ -158,14 +160,14 @@ export function joinLooseEnds(lines, endKeys = new Set()) {
   const count = new Map();
   for (const l of lines) for (const k of new Set(l.keys)) count.set(k, (count.get(k) ?? 0) + 1);
   const index = new LineIndex();
-  for (const l of lines) index.add(l.pts, l, 1);
+  for (const l of lines) index.add(l.pts, l, 2);
   for (const l of lines) {
     for (const [end, i] of [[0, 0], [1, l.pts.length - 1]]) {
       const k = l.keys[i];
       if (l.open[end] || endKeys.has(k) || count.get(k) > 1) continue;
       const p = l.pts[i];
       let hit = null;
-      index.near(p, 1, (s, across, along) => {
+      index.near(p, 2, (s, across, along) => {
         if (s.data !== l && across < JOIN && along > 0 && along < s.len && (!hit || across < hit.across)) hit = { s, across };
       });
       if (!hit) continue;
@@ -177,6 +179,31 @@ export function joinLooseEnds(lines, endKeys = new Set()) {
       for (const q of o.edges) if (q.i >= at) q.i++;
       count.set(k, 2);
     }
+  }
+}
+
+/**
+ * Decks keep a drivable grade through ground that rises above them (hillsides, or buildings baked into
+ * the elevation data): lowers what is steeper, which then lies in a cutting.
+ */
+function cutCrests(edges) {
+  for (const e of edges) e.steepest = Math.max(CREST_GRADE[e.kind], (1.05 * Math.abs(e.b.base - e.a.base)) / e.L);
+  for (let pass = 0; pass < 12; pass++) {
+    let moved = 0;
+    for (const e of edges) {
+      const { deck, s, a, b, lift } = e;
+      const last = deck.length - 1;
+      const lower = (i, y) => {
+        if (y >= deck[i] - 0.01) return;
+        moved = Math.max(moved, deck[i] - y);
+        deck[i] = y;
+      };
+      for (const [i, v] of [[0, a], [last, b]]) if (v.low !== undefined) lower(i, v.low + lift);
+      for (let i = 1; i <= last; i++) lower(i, deck[i - 1] + (s[i] - s[i - 1]) * e.steepest);
+      for (let i = last - 1; i >= 0; i--) lower(i, deck[i + 1] + (s[i + 1] - s[i]) * e.steepest);
+      for (const [i, v] of [[0, a], [last, b]]) v.low = Math.min(v.low ?? Infinity, deck[i] - lift);
+    }
+    if (pass && moved < 0.02) break;
   }
 }
 
@@ -217,7 +244,8 @@ function fillSags(edges) {
  * the two halves of a bridge meet (undefined if unknown).
  * crossed(p, dir, layer) = level (0 = ground) of the highest road or railway passing under a deck at p, or null.
  * mayRaise(p) = false where a neighbouring tile couldn't know about a raised landing.
- * Sets line.deckAt(e, n). Returns a Map from vertex id to { at: "e,n", y, raise } for every landing:
+ * Sets line.deckAt(e, n), and line.sagAt(e, n) = meters it lies below ground where it's in a cutting
+ * (else null). Returns a Map from vertex id to { at: "e,n", y, raise } for every landing:
  * the ground height decks meet there and how far that is above the terrain.
  */
 export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
@@ -341,12 +369,17 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
     });
     // Round off the crests and dips, then keep clear of the ground.
     for (let k = 0; k < 4; k++) e.deck = e.deck.map((y, i, d) => (i && i < d.length - 1 ? (d[i - 1] + 2 * y + d[i + 1]) / 4 : y));
-    e.deck = e.deck.map((y, i) => Math.max(y, raw[i] + Math.min(0.3, 0.1 * Math.min(s[i], L - s[i]))) + e.lift);
+    const end = e.deck.length - 1;
+    e.deck = e.deck.map((y, i) => (((i ? i === end && b : a) || {}).given ?? Math.max(y, raw[i] + Math.min(0.3, 0.1 * Math.min(s[i], L - s[i])))) + e.lift);
   }
+  cutCrests(edges);
   fillSags(edges);
   for (const l of lines) {
     const join = (key) => l.parts.flatMap((e, i) => (i ? e[key].slice(1) : e[key]));
-    l.deckAt = profileSampler(join('pts'), join('deck'), 0);
+    const [pts, deck, raw] = [join('pts'), join('deck'), join('raw')];
+    l.deckAt = profileSampler(pts, deck, 0);
+    const depth = deck.map((y, i) => raw[i] - y + l.lift + 0.05);
+    l.sagAt = depth.some((d) => d > 0.1) ? profileSampler(pts, depth, 0) : null;
   }
   const landings = new Map();
   for (const l of lines) {
@@ -360,12 +393,17 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
 
 /**
  * Embankments: how far the vertices of the ground roads around raised landings are lifted, falling
- * off along the roads. lines: [{ pts, keys }]. Returns a Map from vertex id to meters.
+ * off along the roads. lines: [{ pts, keys }]. Returns a Map from vertex id to [meters, grade].
  */
 export function spreadRaises(landings, lines) {
   const raise = new Map();
   for (const [k, { raise: r }] of landings) if (r > 0.05) raise.set(k, r);
-  if (!raise.size) return raise;
+  return spreadAlong(raise, lines, APPROACH);
+}
+
+/** Map vertex id -> meters, falling off by `grade` along the lines: Map vertex id -> [meters, grade]. */
+function spreadAlong(values, lines, grade) {
+  if (!values.size) return values;
   const links = new Map();
   const link = (k, o, d) => (links.get(k) ?? links.set(k, []).get(k)).push([o, d]);
   for (const { pts, keys } of lines) {
@@ -375,16 +413,77 @@ export function spreadRaises(landings, lines) {
       link(keys[i - 1], keys[i], d);
     }
   }
-  const queue = [...raise.keys()];
+  const queue = [...values.keys()];
   while (queue.length) {
     const k = queue.shift();
     for (const [o, d] of links.get(k) ?? []) {
-      const r = raise.get(k) - d * APPROACH;
-      if (r > (raise.get(o) ?? 0) + 1e-6) {
-        raise.set(o, r);
+      const r = values.get(k) - d * grade;
+      if (r > (values.get(o) ?? 0) + 1e-6) {
+        values.set(o, r);
         queue.push(o);
       }
     }
   }
-  return raise;
+  return new Map([...values].map(([k, r]) => [k, [r, grade]]));
+}
+
+/**
+ * Roads that cross a bridge deck lying in a cutting can't pass below it: they come down to its level.
+ * Adds a vertex to those lines there. lines: [{ pts, keys }] on the ground; reachable(p, meters) = false
+ * where a neighbouring tile would have to know.
+ * Returns a Map from vertex id to [meters below ground, grade] like spreadRaises.
+ */
+export function sinkCrossings(bridgeLines, lines, reachable) {
+  const cuts = new LineIndex();
+  for (const l of bridgeLines) if (l.sagAt && l.kind !== 'foot') cuts.add(l.pts, l);
+  const depth = new Map();
+  if (!cuts.cells.size) return depth;
+  for (const l of lines) {
+    for (let i = 1; i < l.pts.length; i++) {
+      const [a, b] = [l.pts[i - 1], l.pts[i]];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      let best = null;
+      for (let s = 0; s <= len; s += 10) {
+        cuts.near([a[0] + ((b[0] - a[0]) * s) / len, a[1] + ((b[1] - a[1]) * s) / len], 10, ({ a: c, dir, len: size, data }) => {
+          const cross = (b[0] - a[0]) * dir[1] - (b[1] - a[1]) * dir[0];
+          if (Math.abs(cross) < 0.2 * len) return;
+          const u = ((c[0] - a[0]) * dir[1] - (c[1] - a[1]) * dir[0]) / cross;
+          const v = ((c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])) / cross;
+          if (u * len < 0.5 || (1 - u) * len < 0.5 || v < 0 || v > size) return;
+          const p = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+          const d = data.sagAt(...p);
+          if (d > 0.3 && d > (best?.d ?? 0) && reachable(p, d / SINK_GRADE)) best = { p, d };
+        });
+      }
+      if (!best) continue;
+      const k = `cut ${best.p}`;
+      l.pts.splice(i, 0, best.p);
+      l.keys.splice(i, 0, k);
+      depth.set(k, best.d);
+      i++;
+    }
+  }
+  return spreadAlong(depth, lines, SINK_GRADE);
+}
+
+/**
+ * Heights that fall off along the roads from some vertices: values = Map vertex id -> [meters, grade].
+ * Returns (e, n) => meters along the line { pts, keys }, or null when it's level all the way.
+ */
+export function slopeAlong({ pts, keys }, values) {
+  if (!keys.some((k) => values.has(k))) return null;
+  const line = [];
+  const heights = [];
+  for (let i = 1; i < pts.length; i++) {
+    const [[va, ga], [vb, gb]] = [values.get(keys[i - 1]) ?? [0, 1], values.get(keys[i]) ?? [0, 1]];
+    const piece = densify([pts[i - 1], pts[i]], 3);
+    const s = polylineLengths(piece);
+    const L = s[s.length - 1];
+    piece.forEach((p, j) => {
+      if (j === 0 && i > 1) return;
+      line.push(p);
+      heights.push(Math.max(0, va - s[j] * ga, vb - (L - s[j]) * gb));
+    });
+  }
+  return profileSampler(line, heights, 0);
 }

@@ -1,0 +1,82 @@
+{
+  "london": {
+    "blocked": 1,
+    "groundSteps": 0,
+    "bridgeSteps": 3,
+    "seams": 0,
+    "tunnels": 2,
+    "steepDecks": 0
+  },
+  "nyc": {
+    "blocked": 0,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 3,
+    "steepDecks": 0
+  },
+  "la": {
+    "blocked": 3,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 2,
+    "steepDecks": 66
+  },
+  "tokyo": {
+    "blocked": 10,
+    "groundSteps": 3,
+    "bridgeSteps": 3,
+    "seams": 2,
+    "tunnels": 6,
+    "steepDecks": 29
+  },
+  "milan": {
+    "blocked": 3,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 1,
+    "steepDecks": 0
+  },
+  "bologna": {
+    "blocked": 3,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 1,
+    "steepDecks": 0
+  },
+  "paris": {
+    "blocked": 3,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0
+  },
+  "venice": {
+    "blocked": 0,
+    "groundSteps": 0,
+    "bridgeSteps": 1,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0
+  },
+  "pianoro": {
+    "blocked": 0,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0
+  },
+  "lyon": {
+    "blocked": 0,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 10,
+    "steepDecks": 21
+  }
+}

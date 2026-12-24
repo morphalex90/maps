@@ -1,26 +1,13 @@
 // Bridges across a tile edge: both tiles solve the pair of tiles they share it with, from the same
 // input in the same order, so they arrive at the same deck height there.
-import { VectorTile } from '@mapbox/vector-tile';
-import { PbfReader } from 'pbf';
-import { cachedFetch } from './cache.js';
-import { classifyLine, clipLine } from './roadLines.js';
+import { neighbourTile, tileLines } from './neighbours.js';
 import { crossingLevels, joinLooseEnds, solveBridges } from './roadNetwork.js';
 import { pairHeights } from './terrain.js';
 import { tileBounds, tileToLonLat } from './tilemath.js';
 
-const SNAP = 4; // tile units within which the two halves of a line are the same one
+export const SNAP = 4; // tile units within which the two halves of a line are the same one
+const BESIDE = 200; // tile units from the edge within which buildings of this tile may stand on a neighbour's street
 const EPS = 1e-6;
-
-async function fetchTile(tileUrl, z, x, y) {
-  try {
-    const n = 2 ** z;
-    const res = await cachedFetch(tileUrl.replace('{z}', z).replace('{x}', ((x % n) + n) % n).replace('{y}', y));
-    if (!res.ok || res.status === 204) return null;
-    return new VectorTile(new PbfReader(new Uint8Array(await res.arrayBuffer())));
-  } catch {
-    return null; // offline: the neighbour can't be shown either
-  }
-}
 
 /**
  * Sets `y` (meters, without lift) on the tile-edge crossings (line.edges: [{ i, at: tile units }]) of
@@ -31,7 +18,7 @@ export async function seamHeights({ z, x, y, tile, tileUrl, project }, bridgeLin
   await Promise.all(sides.map(async ([dx, dy, across, far]) => {
     const own = bridgeLines.flatMap((l) => l.edges.filter((q) => Math.abs(across(q.at) - far * l.extent) < EPS).map((q) => ({ l, q })));
     if (!own.length) return;
-    const other = await fetchTile(tileUrl, z, x + dx, y + dy);
+    const other = await neighbourTile(tileUrl, z, x + dx, y + dy);
     if (!other) return;
     const parts = [{ x, y, tile, mine: true }, { x: x + dx, y: y + dy, tile: other }];
     if (!far) parts.reverse(); // west or north one first
@@ -56,31 +43,22 @@ function solvePair(tiles, beside, heightAt, project, z) {
   const ends = [[], []]; // bridge ends on the shared edge, per tile
   const key = (p) => `${Math.round(p.x * 16)},${Math.round(p.y * 16)}`;
   tiles.forEach((t, side) => {
-    const layer = t.tile.layers.transportation;
-    for (let i = 0; i < (layer?.length ?? 0); i++) {
-      const f = layer.feature(i);
-      const type = f.type === 2 ? classifyLine(f.properties) : null;
-      if (!type || (type.tunnel && !type.foot)) continue;
-      const E = layer.extent;
+    for (const { type, layer, E, piece } of tileLines(t.tile)) {
+      if (type.tunnel && !type.foot) continue;
       const shift = (p) => ({ x: p.x + (beside ? side * E : 0), y: p.y + (beside ? 0 : side * E) });
-      const toLocal = (p) => project(tileToLonLat(t.x + p.x / E, t.y + p.y / E, z));
-      for (const piece of f.loadGeometry().flatMap((raw) => clipLine(raw, E))) {
-        if (piece.length < 2) continue;
-        const l = { pts: piece.map(toLocal), keys: piece.map((p) => key(shift(p))) };
-        if (!type.bridge) {
-          for (const k of l.keys) groundKeys.add(k);
-          if (!type.foot) ground.push(l);
-          continue;
-        }
-        Object.assign(l, { kind: type.kind, width: type.width, layer: f.properties.layer, lift: 0, edges: [], open: [0, piece.length - 1].map((at, end) => {
-          const p = piece[at];
-          const along = beside ? p.y : p.x;
-          const onShared = Math.abs((beside ? p.x : p.y) - (side ? 0 : E)) < EPS;
-          if (onShared) ends[side].push({ l, at, end, t: along });
-          return onShared || p.x < EPS || p.y < EPS || p.x > E - EPS || p.y > E - EPS;
-        }) });
-        bridges.push(l);
+      const l = { pts: piece.map((p) => project(tileToLonLat(t.x + p.x / E, t.y + p.y / E, z))), keys: piece.map((p) => key(shift(p))) };
+      if (!type.bridge) {
+        for (const k of l.keys) groundKeys.add(k);
+        if (!type.foot) ground.push(l);
+        continue;
       }
+      Object.assign(l, { kind: type.kind, width: type.width, layer, lift: 0, edges: [], open: [0, piece.length - 1].map((at, end) => {
+        const p = piece[at];
+        const onShared = Math.abs((beside ? p.x : p.y) - (side ? 0 : E)) < EPS;
+        if (onShared) ends[side].push({ l, at, end, t: beside ? p.y : p.x });
+        return onShared || p.x < EPS || p.y < EPS || p.x > E - EPS || p.y > E - EPS;
+      }) });
+      bridges.push(l);
     }
   });
 
@@ -107,4 +85,63 @@ function solvePair(tiles, beside, heightAt, project, z) {
   const inland = ([e, n]) => tiles.some(({ bounds: q }) => Math.min(e - q.minE, q.maxE - e, n - q.minN, q.maxN - n) > 50);
   solveBridges(bridges.filter((l) => linked.has(l)), groundKeys, heightAt, crossingLevels(ground, bridges), inland);
   return seam.map(({ a, b }) => ({ kind: a.l.kind, tA: a.t, tB: b.t, y: a.l.deckAt(...a.l.pts[a.end ? a.l.pts.length - 1 : 0]) }));
+}
+
+/**
+ * The car roads around a tile as one network with its own: own = { ground, tunnels }, lines { pts, keys,
+ * raw (tile units), rail } cut at the tile's edges. Lines of the four tiles beside it are added in the
+ * same units and share a vertex with the own line they continue.
+ * Returns { ground, tunnels, level: vertex ids where bridges start, edge: ids on a tile edge, beside:
+ * [{ pts, width }] = streets just across the edge }.
+ */
+export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage) {
+  const net = { ground: [...own.ground], tunnels: [...own.tunnels], level: new Set(), edge: new Set(), beside: [] };
+  const ends = []; // of own lines, on the tile's edge
+  const E = 4096;
+  const onEdge = (p) => [p.x, p.y].some((c) => Math.abs(c) < EPS || Math.abs(c - E) < EPS);
+  for (const l of [...own.ground, ...own.tunnels]) {
+    for (const i of [0, l.raw.length - 1]) {
+      if (!onEdge(l.raw[i])) continue;
+      ends.push({ p: l.raw[i], at: l.pts[i], key: l.keys[i], l });
+      net.edge.add(l.keys[i]);
+    }
+  }
+  const sides = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  const tiles = await Promise.all(sides.map(([dx, dy]) => neighbourTile(tileUrl, z, x + dx, y + dy)));
+  sides.forEach(([dx, dy], side) => {
+    for (const { type, cls, layer, piece } of tileLines(tiles[side])) {
+      const street = !type.rail && !type.tunnel && !type.bridge && type.width >= 2.5;
+      if (type.foot && !street) continue;
+      const raw = piece.map((p) => ({ x: p.x + dx * E, y: p.y + dy * E }));
+      const l = { raw, pts: raw.map((p) => project(tileToLonLat(x + p.x / E, y + p.y / E, z))), keys: raw.map((p) => p.x * 65536 + p.y), rail: type.rail, open: [], edges: [] };
+      if (street && raw.some((p) => Math.max(-p.x, p.x - E, -p.y, p.y - E) < BESIDE)) net.beside.push({ pts: l.pts, width: type.width });
+      if (type.foot) continue;
+      const last = raw.length - 1;
+      if (type.bridge) {
+        for (const i of [0, last]) if (!onEdge(piece[i])) net.level.add(l.keys[i]);
+        continue;
+      }
+      for (const i of [0, last]) {
+        if (!onEdge(piece[i])) continue;
+        let best = null;
+        for (const q of ends) {
+          const d = Math.hypot(q.p.x - raw[i].x, q.p.y - raw[i].y);
+          if (!!q.l.rail === type.rail && d < (best?.d ?? SNAP)) best = { d, q };
+        }
+        if (best) {
+          [l.keys[i], l.pts[i]] = [best.q.key, best.q.at];
+          if (type.tunnel && best.q.l.tunnel) (l.halves ??= []).push(best.q.l);
+        }
+        net.edge.add(l.keys[i]);
+      }
+      if (!type.tunnel) net.ground.push(l);
+      else net.tunnels.push(Object.assign(l, { tunnel: true, cls, layer, layered: layer < 0 }));
+    }
+  });
+  joinLooseEnds(net.ground.filter((l) => !l.rail));
+  // Both halves of a tunnel are the same kind of tunnel.
+  for (const t of net.tunnels) t.passage = isPassage(t, net.ground);
+  for (const t of net.tunnels) for (const o of t.halves ?? []) t.passage = o.passage = t.passage && o.passage;
+  for (const t of net.tunnels) if (t.passage) for (const k of t.keys) net.level.add(k);
+  return net;
 }

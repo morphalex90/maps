@@ -261,10 +261,21 @@ async function start() {
     }
     fwd.set(Math.sin(car.heading), 0, Math.cos(car.heading));
     const a = car.heading + orbit.yaw;
-    const flat = orbit.dist * Math.cos(orbit.pitch);
-    camTarget.set(car.position.x - Math.sin(a) * flat, car.position.y + orbit.dist * Math.sin(orbit.pitch), car.position.z - Math.cos(a) * flat);
+    // In a tunnel the camera follows closer, below the ceiling.
+    const roof = world.roofAt(car.position.x, car.position.z, car.position.y);
+    const flat = Math.min(roof < Infinity ? 7.5 : Infinity, orbit.dist * Math.cos(orbit.pitch));
+    const camY = Math.min(car.position.y + orbit.dist * Math.sin(orbit.pitch), roof - 1.5);
+    camTarget.set(car.position.x - Math.sin(a) * flat, camY, car.position.z - Math.cos(a) * flat);
     camera.position.lerp(camTarget, 1 - Math.exp(-dt * (orbit.dragging ? 25 : 5)));
-    camera.position.y = Math.max(camera.position.y, world.groundAt(camera.position.x, camera.position.z, car.position.y) + 0.4);
+    const cam = camera.position;
+    let floor = world.groundAt(cam.x, cam.z, car.position.y);
+    // Where the tunnel bends the camera would end up in the rock.
+    for (let i = 0; i < 6 && floor > roof; i++) {
+      cam.lerp(car.position, 0.3);
+      floor = world.groundAt(cam.x, cam.z, car.position.y);
+    }
+    if (floor < roof) cam.y = Math.max(cam.y, floor + 0.4);
+    cam.y = Math.min(cam.y, world.roofAt(cam.x, cam.z, car.position.y) - 0.5);
     // Look ahead of the car in the chase view, at the car itself when orbiting round it.
     const ahead = 4 * Math.max(0, Math.cos(orbit.yaw)) * Math.min(1, orbit.dist / DEFAULT_DIST);
     lookAt.copy(car.position).addScaledVector(fwd, ahead).setY(car.position.y + 0.9 + 0.6 * Math.max(0, Math.cos(orbit.yaw)));

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { makeProjection, closestOnSegment } from './geo.js';
 import { SegmentGrid } from './grid.js';
 
+import { TUNNEL_H } from './roadLines.js';
 import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
 import { buildSignMeshes, buildShopSigns } from './signs.js';
 import { buildProps } from './props.js';
@@ -13,7 +14,8 @@ import { cachedFetch } from './cache.js';
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const LOAD_DIST = 600; // load tiles within this many meters of the car
 const UNLOAD_DIST = 1500; // drop tiles farther than this
-const WORKERS = 2;
+const WORKERS = Math.min(4, Math.max(2, (navigator.hardwareConcurrency ?? 4) >> 1));
+const START_DIST = 150; // tiles within this many meters of the origin are needed before driving off
 
 const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
 const TRENCH = 1; // meters below the terrain from which a road lies in a trench
@@ -57,7 +59,8 @@ export class World {
     if (!res.ok) throw new Error(`Tile service error ${res.status}`);
     this.tileUrl = (await res.json()).tiles[0];
 
-    const keys = this.tilesNear(0, 0, LOAD_DIST);
+    // The rest of the surroundings follows while the player is already driving.
+    const keys = this.tilesNear(0, 0, START_DIST);
     let done = 0;
     onStatus(`Loading map tiles… 0/${keys.length}`);
     await Promise.all(keys.map((k) => this.load(k).then(() => onStatus(`Loading map tiles… ${++done}/${keys.length}`))));
@@ -263,21 +266,35 @@ export class World {
   groundAt(x, z, currentY = Infinity) {
     const terrain = this.heightAt(x, z);
     let road = -Infinity;
+    let roof = false; // on the ground above a tunnel
     let edge = -Infinity; // beside or past the end of a road in a trench: only counts off every road
-    this.#decksAt('surfaceGrid', x, z, (deck, d, halfW) => {
+    this.#decksAt('surfaceGrid', x, z, (deck, d, halfW, id) => {
       if (d > halfW + EDGE_BLEND) return;
+      if (id < 0 && currentY > terrain - 2) {
+        roof = true;
+        return;
+      }
       const t = Math.max(0, d - halfW) / EDGE_BLEND;
       const y = deck + (terrain - deck) * t;
       if (y > currentY + 1.2) return;
       if (t > 0 && terrain - deck > TRENCH) edge = Math.max(edge, y);
       else road = Math.max(road, y);
     });
-    if (road === -Infinity) road = edge;
-    let y = road > -Infinity ? road : terrain;
     this.#decksAt('bridgeGrid', x, z, (deck, d, halfW) => {
-      if (d <= halfW && deck > y && deck <= currentY + 1.2) y = deck;
+      if (d <= halfW && deck <= currentY + 1.2) road = Math.max(road, deck); // may lie in a cutting
     });
-    return y;
+    if (road === -Infinity) road = edge;
+    if (roof && road < terrain - TRENCH) return terrain; // not down the ramp in front of its mouth
+    return road > -Infinity ? road : terrain;
+  }
+
+  /** Height of the tunnel ceiling above something at height y, Infinity in the open. */
+  roofAt(x, z, y) {
+    let roof = Infinity;
+    this.#decksAt('surfaceGrid', x, z, (floor, d, halfW, id) => {
+      if (id < 0 && d <= halfW + 0.3 && Math.abs(y - floor - TUNNEL_H / 2) < TUNNEL_H) roof = Math.min(roof, floor + TUNNEL_H);
+    });
+    return roof;
   }
 
   /**
@@ -296,9 +313,9 @@ export class World {
         const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - seg.ax) * dx + (z - seg.az) * dz) / len2)) : 0;
         const d = Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t));
         const prev = near.get(id);
-        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW]);
+        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW, id]);
       });
-      for (const [d, y, halfW] of near.values()) fn(y, d, halfW);
+      for (const [d, y, halfW, id] of near.values()) fn(y, d, halfW, id);
     }
   }
 

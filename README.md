@@ -29,7 +29,9 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 - `src/roadNetwork.js` – how roads relate: widths that fit dual carriageways and walls, junctions, bridge decks solved
   as one network (viaducts stay up across OSM way splits)
 - `src/seams.js` – bridges across a tile edge: solves both tiles together, so the halves meet at the same height
-- `src/underpass.js` – short road tunnels below railways and roads: ramps, trenches cut into the terrain, walls
+- `src/underpass.js` – road tunnels, from railway underpasses to long ones below a hill: ramps, trenches cut into the
+  terrain, walls (planned together with the four neighbouring tiles; tunnels spanning three or more tiles are left out)
+- `src/neighbours.js` – decoded neighbouring tiles, shared by the two above
 - `src/roadLines.js` – which road lines are drawn and how wide, clipping to the tile
 - `src/terrain.js` – heightmap decoding, stitching to neighbouring tiles, height sampling, terrain mesh
 - `src/buildingStyle.js` – infers building style (glass tower, shop, industrial, civic, house, landmark…) from height,
@@ -43,6 +45,12 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 - `src/props.js` – low-poly props (lamps, trees, parked cars, bus/tram stops, metro signs, bins, bollards, traffic lights…),
   one `InstancedMesh` per type per tile
 - `src/minimap.js`, `src/labels.js`, `src/search.js` (Photon geocoder), `src/car.js`, `src/main.js`
+
+## Tests
+
+`npm test` loads real places in headless Chromium, counts defects (blocked roads, height steps, tile seams, steep
+decks, broken tunnels) against `test/limits.json` and drives a few roads. It needs network access and a browser:
+`npx playwright-core install chromium`, or set `CHROME_PATH`. See `test/run.js` for options.
 
 Map data © OpenStreetMap contributors (ODbL), tiles by OpenFreeMap, terrain by AWS Terrain Tiles (Mapzen/Tilezen sources), search by Photon.
 

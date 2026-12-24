@@ -75,6 +75,17 @@ export async function fetchHeightmap(z, x, y) {
   return { grid, wide };
 }
 
+/** (east, north) => meters, between the pixel centres of a W × H image covering the bounds. */
+function pixelSampler(pixel, W, H, { minE, maxE, minN, maxN }) {
+  return (e, n) => {
+    const u = Math.min(W - 1, Math.max(0, ((e - minE) / (maxE - minE)) * W - 0.5));
+    const v = Math.min(H - 1, Math.max(0, ((maxN - n) / (maxN - minN)) * H - 0.5));
+    const [i, j] = [Math.min(W - 2, Math.floor(u)), Math.min(H - 2, Math.floor(v))];
+    const [fu, fv] = [u - i, v - j];
+    return (pixel(i, j) * (1 - fu) + pixel(i + 1, j) * fu) * (1 - fv) + (pixel(i, j + 1) * (1 - fu) + pixel(i + 1, j + 1) * fu) * fv;
+  };
+}
+
 /**
  * Raw heights over two adjacent tiles, the same whichever of them asks: (east, north) => meters, or
  * null when unavailable. a, b: { x, y, bounds }, west or north one first.
@@ -84,17 +95,23 @@ export async function pairHeights(z, a, b) {
   if (!maps[0] || maps[0].length !== maps[1]?.length) return null;
   const N = Math.round(Math.sqrt(maps[0].length));
   const beside = a.y === b.y;
-  const [W, H] = beside ? [2 * N, N] : [N, 2 * N];
-  const { minE, maxN } = a.bounds;
-  const { maxE, minN } = b.bounds;
-  const at = (i, j) => (beside ? maps[i >= N ? 1 : 0][j * N + (i % N)] : maps[j >= N ? 1 : 0][(j % N) * N + i]);
-  return (e, n) => {
-    const u = Math.min(W - 1, Math.max(0, ((e - minE) / (maxE - minE)) * W - 0.5));
-    const v = Math.min(H - 1, Math.max(0, ((maxN - n) / (maxN - minN)) * H - 0.5));
-    const [i, j] = [Math.min(W - 2, Math.floor(u)), Math.min(H - 2, Math.floor(v))];
-    const [fu, fv] = [u - i, v - j];
-    return (at(i, j) * (1 - fu) + at(i + 1, j) * fu) * (1 - fv) + (at(i, j + 1) * (1 - fu) + at(i + 1, j + 1) * fu) * fv;
+  const pixel = (i, j) => (beside ? maps[i >= N ? 1 : 0][j * N + (i % N)] : maps[j >= N ? 1 : 0][(j % N) * N + i]);
+  return pixelSampler(pixel, beside ? 2 * N : N, beside ? N : 2 * N, { minE: a.bounds.minE, maxN: a.bounds.maxN, maxE: b.bounds.maxE, minN: b.bounds.minN });
+}
+
+/** Raw heights over a tile and the eight around it, which agree with what those tiles see: (east, north) => meters, or null. */
+export async function wideHeights(z, x, y, { minE, maxE, minN, maxN }) {
+  const maps = await Promise.all([-1, 0, 1].flatMap((dy) => [-1, 0, 1].map((dx) => fetchPixels(z, x + dx, y + dy))));
+  const own = maps[4];
+  if (!own) return null;
+  const N = Math.round(Math.sqrt(own.length));
+  const pixel = (i, j) => {
+    const hm = maps[Math.floor(j / N) * 3 + Math.floor(i / N)];
+    if (hm?.length === own.length) return hm[(j % N) * N + (i % N)];
+    return own[Math.min(N - 1, Math.max(0, j - N)) * N + Math.min(N - 1, Math.max(0, i - N))];
   };
+  const [w, h] = [maxE - minE, maxN - minN];
+  return pixelSampler(pixel, 3 * N, 3 * N, { minE: minE - w, maxE: maxE + w, minN: minN - h, maxN: maxN + h });
 }
 
 const BED = 0.8; // meters the lake/river bed is drawn below the water

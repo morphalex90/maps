@@ -1,32 +1,33 @@
-// Underpasses: short road tunnels below a railway or another road, and the open trenches in which the
-// streets on both sides run down to them (pure, runs in the tile worker).
+// Road tunnels: from short underpasses below a railway to long ones below a hill, and the open trenches
+// in which the streets on both sides run down to them (pure, runs in the tile worker).
 // Coordinates are local [east, north] meters.
-import { densify, offsetLine, polylineLengths } from './meshing.js';
+import { Mesher, densify, offsetLine } from './meshing.js';
+import { TUNNEL_H as CLEARANCE } from './roadLines.js';
 import { profileSampler } from './streetDetail.js';
 
-export const CLEARANCE = 4.5; // road surface to ceiling
 const DEPTH = 5; // road surface below the ground above it
-const MAX_DEPTH = 7.5;
-const MAX_SPAN = 250; // meters; longer tunnels are real ones, not underpasses
+const MAX_DEPTH = 7.5; // at the mouth
+const LEVEL = 5.5; // further down per layer, where tunnels cross
 const GRADES = [0.08, 0.11, 0.15]; // ramps, steeper where there is no room
+const MAX_GRADE = 0.2; // of a tunnel between mouths at different heights
 const MARGIN = 0.3; // kerb between the carriageway and the trench wall
 const PARAPET = 0.9;
 const SUNK = 0.02; // meters below ground from which a road needs a trench
 
 /**
- * Decides which tunnels become underpasses, and how deep the roads around them lie.
- * tunnels, groundLines: [{ pts, keys }], uncut; ground lines with `rail` can't be lowered, nor can the
- * vertices in keepLevel. inside(p) = false near the tile's edge, where the neighbouring tile doesn't
- * know about the ramp. Those without room for their ramps are left out.
+ * Decides how deep tunnels and the roads leading into them lie. Works on a network that reaches into
+ * the neighbouring tiles, so that both sides of a tile edge come to the same result.
+ * tunnels, ground: [{ pts, keys }] cut at tile edges; ground lines with `rail` can't be lowered, nor can
+ * the vertices in `level`; edge = vertices on tile edges. tileOf(p) = which tile a point is in.
+ * Tunnels with fewer than two mouths, that span more than two tiles or have no room for their ramps are left out.
  * Returns { tunnels: Map tunnel -> (e, n) => road height, portals: Map "e,n" -> road height,
- * sagOf(line) => (e, n) => meters below the terrain, or null }.
+ * closed: Set of "e,n" where a branch ends underground, sag: Map vertex id -> [meters below ground, grade at which that decreases along the roads] }.
  */
-export function planUnderpasses({ tunnels, groundLines, heightAt, keepLevel, inside }) {
-  const accepted = new Map();
-  const portals = new Map();
-  const sag = new Map(); // vertex id -> [meters, grade] of the ramps
+export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) {
+  const plan = { tunnels: new Map(), portals: new Map(), closed: new Set(), sag: new Map() };
+  if (!tunnels.length) return plan;
   const links = new Map();
-  for (const l of tunnels.length ? groundLines : []) {
+  for (const l of ground) {
     l.keys.forEach((k, i) => {
       if (!links.has(k)) links.set(k, []);
       for (const j of [i - 1, i + 1]) if (l.keys[j] !== undefined) links.get(k).push({ to: l.keys[j], a: l.pts[i], b: l.pts[j], rail: l.rail });
@@ -34,86 +35,136 @@ export function planUnderpasses({ tunnels, groundLines, heightAt, keepLevel, ins
   }
 
   for (const group of connected(tunnels)) {
-    const nodes = new Map(); // vertex id -> { p, near: [[node, distance]], y }
-    for (const t of group) {
-      t.keys.forEach((k, i) => {
-        const v = nodes.get(k) ?? { p: t.pts[i], near: [] };
-        nodes.set(k, v);
-        if (!i) return;
-        const o = nodes.get(t.keys[i - 1]);
-        const d = Math.hypot(v.p[0] - o.p[0], v.p[1] - o.p[1]) || 0.01;
-        v.near.push([o, d]);
-        o.near.push([v, d]);
+    const touched = new Set();
+    const nodes = new Map(); // vertex id -> node { p, near: [[node, distance]] }
+    const all = [];
+    const add = (p) => all[all.push({ p, near: [], ground: heightAt(...p) }) - 1];
+    const join = (a, b) => {
+      const d = Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1]) || 0.01;
+      a.near.push([b, d]);
+      b.near.push([a, d]);
+    };
+    const lines = group.map((t) => {
+      const line = [];
+      t.pts.forEach((p, i) => {
+        if (!nodes.has(t.keys[i])) nodes.set(t.keys[i], add(p));
+        const v = nodes.get(t.keys[i]);
+        if (i) {
+          const between = densify([t.pts[i - 1], p], 5).slice(1, -1).map(add);
+          touched.add(tileOf([(p[0] + t.pts[i - 1][0]) / 2, (p[1] + t.pts[i - 1][1]) / 2]));
+          for (const q of [...between, v]) {
+            join(line[line.length - 1], q);
+            line.push(q);
+          }
+        } else line.push(v);
       });
-    }
-    const all = [...nodes.values()];
-    const span = Math.hypot(...[0, 1].map((c) => Math.max(...all.map((v) => v.p[c])) - Math.min(...all.map((v) => v.p[c]))));
+      return { t, line, layer: Math.max(1, -(t.layer ?? -1)) };
+    });
     const mouths = [...nodes].filter(([k]) => links.has(k));
-    if (span > MAX_SPAN || mouths.length < 2 || !all.every((v) => inside(v.p))) continue;
-    if (all.some((v) => v.near.length === 1 && !mouths.some((m) => m[1] === v))) continue; // leads nowhere
+    for (const [, v] of mouths) v.mouth = true;
+    if (touched.size > 2 || mouths.length < 2 || [...nodes].some(([k, v]) => v.near.length === 1 && !v.mouth && edge.has(k))) continue;
 
-    // Straight from mouth to mouth, then as deep as it takes to stay covered.
-    for (const v of all) v.y = heightAt(...v.p);
-    const free = all.filter((v) => !mouths.some((m) => m[1] === v));
-    for (let it = 0; it < 300 && free.length; it++) {
-      for (const v of free) v.y = v.near.reduce((sum, [o, d]) => sum + o.y / d, 0) / v.near.reduce((sum, [, d]) => sum + 1 / d, 0);
+    // Straight from mouth to mouth, but always covered, and deeper on lower layers.
+    relax(all);
+    const away = spread(all, (v) => (v.mouth ? 0 : Infinity), 1);
+    for (const v of all) v.want = Math.min(v.line, v.ground) - DEPTH;
+    for (const { line, layer } of lines) {
+      if (layer > 1) for (const v of line) v.want = Math.min(v.want, v.ground - DEPTH - Math.min((layer - 1) * LEVEL, Math.max(0, away.get(v) - 10) * 0.06));
     }
-    let depth = DEPTH;
-    for (const t of group) {
-      const at = profileSampler(t.pts, t.keys.map((k) => nodes.get(k).y), 0);
-      for (const p of densify(t.pts, 5)) depth = Math.max(depth, DEPTH + at(...p) - heightAt(...p));
-    }
-    if (depth > MAX_DEPTH) continue;
+    const grade = Math.max(GRADES[0], 1.05 * Math.max(...all.flatMap((v) => v.near.map(([o, d]) => (d < 1 ? 0 : Math.abs(o.line - v.line) / d)))));
+    if (grade > MAX_GRADE) continue;
+    const y = spread(all, (v) => v.want, grade);
+    const from = new Map(mouths.map(([k, v]) => [k, v.ground - y.get(v)]));
+    if (Math.max(...from.values()) > MAX_DEPTH) continue;
 
-    const ramps = GRADES.map((g) => ramp(mouths.map(([k]) => k), depth, g)).find((r) => r);
+    const ramps = GRADES.map((g) => ramp(from, g, new Set(touched))).find((r) => r);
     if (!ramps) continue;
-    for (const [k, v] of ramps) if (v[0] > (sag.get(k)?.[0] ?? 0)) sag.set(k, v);
-    for (const [, v] of mouths) portals.set(`${v.p}`, v.y - depth);
-    for (const t of group) accepted.set(t, profileSampler(t.pts, t.keys.map((k) => nodes.get(k).y - depth), 0));
+    for (const [k, v] of ramps) if (v[0] > (plan.sag.get(k)?.[0] ?? 0)) plan.sag.set(k, v);
+    for (const [, v] of mouths) plan.portals.set(`${v.p}`, y.get(v));
+    for (const v of all) if (v.near.length === 1 && !v.mouth) plan.closed.add(`${v.p}`);
+    for (const { t, line } of lines) plan.tunnels.set(t, profileSampler(line.map((v) => v.p), line.map((v) => y.get(v)), 0));
   }
+  return plan;
 
   /** Depths along the roads from a tunnel's mouths, or null if something that must stay level is in the way. */
-  function ramp(from, depth, grade) {
-    const out = new Map(from.map((k) => [k, [depth, grade]]));
-    const queue = [...from];
-    if (from.some((k) => keepLevel.has(k))) return null;
+  function ramp(from, grade, touched) {
+    const out = new Map([...from].map(([k, d]) => [k, [d, grade]]));
+    const queue = [...from.keys()];
+    if (queue.some((k) => level.has(k))) return null;
     while (queue.length) {
       const k = queue.shift();
       const here = out.get(k)[0];
-      for (const { to, a, b, rail } of links.get(k) ?? []) {
+      const roads = links.get(k) ?? [];
+      if (edge.has(k) && roads.length < 2 && !from.has(k)) return null; // goes on where we can't follow
+      for (const { to, a, b, rail } of roads) {
         if (rail) return null;
         const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        const reach = Math.min(1, here / grade / (len || 1));
-        if (!inside([a[0] + (b[0] - a[0]) * reach, a[1] + (b[1] - a[1]) * reach])) return null;
+        const half = Math.min(1, here / grade / (len || 1)) / 2;
+        touched.add(tileOf([a[0] + (b[0] - a[0]) * half, a[1] + (b[1] - a[1]) * half]));
+        if (touched.size > 2) return null;
         const d = here - len * grade;
         if (d <= (out.get(to)?.[0] ?? SUNK)) continue;
-        if (keepLevel.has(to)) return null;
+        if (level.has(to)) return null;
         out.set(to, [d, grade]);
         queue.push(to);
       }
     }
     return out;
   }
+}
 
-  const sagOf = ({ pts, keys, rail }) => {
-    if (rail || !keys.some((k) => sag.has(k))) return null;
-    const line = [];
-    const depths = [];
-    for (let i = 1; i < pts.length; i++) {
-      const [a, b] = [pts[i - 1], pts[i]];
-      const [[da, ga], [db, gb]] = [sag.get(keys[i - 1]) ?? [0, 1], sag.get(keys[i]) ?? [0, 1]];
-      const piece = densify([a, b], 3);
-      const s = polylineLengths(piece);
-      const L = s[s.length - 1];
-      piece.forEach((p, j) => {
-        if (j === 0 && i > 1) return;
-        line.push(p);
-        depths.push(Math.max(0, da - s[j] * ga, db - (L - s[j]) * gb));
-      });
+/** Sets v.line: heights on straight lines between the mouths, which lie on the ground. */
+function relax(all) {
+  for (const v of all) v.line = v.ground;
+  // Runs of points between junctions are solved exactly, so a few rounds do.
+  const away = spread(all, (v) => (v.mouth || v.near.length > 2 ? 0 : Infinity), 1);
+  const knots = all.filter((v) => away.get(v) === 0);
+  const runs = [];
+  for (const k of knots) {
+    for (const [first, d] of k.near) {
+      const run = [[k, 0], [first, d]];
+      while (away.get(run[run.length - 1][0]) !== 0) {
+        const [v, s] = run[run.length - 1];
+        const next = v.near.find(([o]) => o !== run[run.length - 2][0]);
+        if (!next) break;
+        run.push([next[0], s + next[1]]);
+      }
+      runs.push(run);
     }
-    return profileSampler(line, depths, 0);
-  };
-  return { tunnels: accepted, portals, sagOf };
+  }
+  const inner = knots.filter((v) => !v.mouth);
+  for (let it = 0; it < 200 && inner.length; it++) {
+    for (const v of inner) {
+      let [sum, w] = [0, 0];
+      for (const run of runs) {
+        if (run[0][0] !== v) continue;
+        const [o, d] = run[run.length - 1];
+        [sum, w] = [sum + o.line / d, w + 1 / d];
+      }
+      if (w) v.line = sum / w;
+    }
+  }
+  for (const run of runs) {
+    const [a, [b, L]] = [run[0][0], run[run.length - 1]];
+    const end = away.get(b) === 0 ? b.line : a.line; // level into a dead end
+    for (const [v, s] of run) if (away.get(v) !== 0) v.line = a.line + ((end - a.line) * s) / L;
+  }
+}
+
+/** Lowest value reachable from any node, rising by `grade` per meter on the way: Map node -> value. */
+function spread(all, value, grade) {
+  const out = new Map(all.map((v) => [v, value(v)]));
+  const queue = all.filter((v) => out.get(v) < Infinity);
+  while (queue.length) {
+    const v = queue.pop();
+    for (const [o, d] of v.near) {
+      const to = out.get(v) + d * grade;
+      if (to >= out.get(o) - 1e-6) continue;
+      out.set(o, to);
+      queue.push(o);
+    }
+  }
+  return out;
 }
 
 /** Groups of lines that share vertices. */
@@ -140,7 +191,7 @@ export class Trenches {
     this.cell = cell;
     this.cells = new Map(); // "x,y" -> [{ ring (CCW), road, open }]
     this.roads = [];
-    this.bounds = [Infinity, Infinity, -Infinity, -Infinity]; // of all open holes
+    this.open = new Set(); // numbers of the cells with open holes
   }
 
   get empty() {
@@ -151,27 +202,40 @@ export class Trenches {
     const c = this.cell;
     const [e, n] = [ring.map((p) => p[0]), ring.map((p) => p[1])];
     for (let x = Math.floor(Math.min(...e) / c); x <= Math.floor(Math.max(...e) / c); x++) {
-      for (let y = Math.floor(Math.min(...n) / c); y <= Math.floor(Math.max(...n) / c); y++) fn(`${x},${y}`);
+      for (let y = Math.floor(Math.min(...n) / c); y <= Math.floor(Math.max(...n) / c); y++) fn(`${x},${y}`, x, y);
     }
+  }
+
+  /** Quick test: may a triangle (offsets of its corners in a position array) touch a hole? */
+  #maybe(pos, a, b, c) {
+    const s = this.cell;
+    const x0 = Math.floor(Math.min(pos[a], pos[b], pos[c]) / s);
+    const x1 = Math.floor(Math.max(pos[a], pos[b], pos[c]) / s);
+    const y0 = Math.floor(-Math.max(pos[a + 2], pos[b + 2], pos[c + 2]) / s);
+    const y1 = Math.floor(-Math.min(pos[a + 2], pos[b + 2], pos[c + 2]) / s);
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) if (this.open.has(x * 65536 + y)) return true;
+    return false;
   }
 
   #addHole(ring, road, open) {
     if (cross(ring[0], ring[1], ring[2]) < 0) ring = [...ring].reverse();
     const hole = { ring, road, open };
-    if (open) for (const [e, n] of ring) this.bounds = [Math.min(this.bounds[0], e), Math.min(this.bounds[1], n), Math.max(this.bounds[2], e), Math.max(this.bounds[3], n)];
-    this.#cellsOf(ring, (k) => (this.cells.get(k) ?? this.cells.set(k, []).get(k)).push(hole));
+    this.#cellsOf(ring, (k, x, y) => {
+      (this.cells.get(k) ?? this.cells.set(k, []).get(k)).push(hole);
+      if (open) this.open.add(x * 65536 + y);
+    });
   }
 
   /**
    * A road lying sagAt(e, n) below ground (null = a covered tunnel), its surface at yAt(e, n).
-   * mouths = which of a tunnel's ends [start, end] come out into the open.
+   * mouths, closed = which of a tunnel's ends [start, end] come out into the open or are walled up.
    */
-  add(line, width, yAt, sagAt = null, mouths = []) {
+  add(line, width, yAt, sagAt = null, mouths = [], closed = []) {
     const pts = densify(line, 3);
     const half = width / 2 + MARGIN;
     const [L, R] = [offsetLine(pts, half), offsetLine(pts, -half)];
     const deep = pts.map((p) => !sagAt || sagAt(...p) > SUNK);
-    const road = { pts, L, R, deep, half, yAt, covered: !sagAt, mouths: [0, pts.length - 1].filter((_, end) => mouths[end]) };
+    const road = { pts, L, R, deep, half, yAt, covered: !sagAt, mouths: [0, pts.length - 1].filter((_, end) => mouths[end]), closed: [0, pts.length - 1].filter((_, end) => closed[end]) };
     if (!deep.some(Boolean)) return;
     this.roads.push(road);
     for (let i = 0; i < pts.length - 1; i++) {
@@ -198,9 +262,10 @@ export class Trenches {
     return densify(pts, 6).some(([e, n]) => this.#near([[e - pad, n - pad], [e + pad, n + pad]]).size);
   }
 
-  #inside(p, except) {
+  /** Is p (at height y) on another sunken road of about the same level? */
+  #inside(p, except, y) {
     for (const h of this.#near([p], false)) {
-      if (h.road !== except && h.ring.every((a, i) => cross(a, h.ring[(i + 1) % h.ring.length], p) > 0.05)) return true;
+      if (h.road !== except && !(Math.abs((h.road?.yAt(...p) ?? y) - y) > 3) && h.ring.every((a, i) => cross(a, h.ring[(i + 1) % h.ring.length], p) > 0.05)) return true;
     }
     return false;
   }
@@ -211,9 +276,6 @@ export class Trenches {
    */
   cut(verts) {
     const at = (v) => [v[0], -v[2]];
-    const b = this.bounds;
-    const [e, n] = [verts.map((v) => v[0]), verts.map((v) => -v[2])];
-    if (Math.max(...e) < b[0] || Math.min(...e) > b[2] || Math.max(...n) < b[1] || Math.min(...n) > b[3]) return null;
     const holes = this.#near(verts.map(at));
     if (!holes.size) return null;
     let polys = [verts];
@@ -252,18 +314,25 @@ export class Trenches {
 
   /** Cuts the holes out of what a Mesher holds. */
   cutMesher(m) {
-    const [pos, uv, col] = [m.pos, m.uv, m.col];
     if (this.empty) return;
-    [m.pos, m.uv, m.col] = [[], [], []];
+    const { pos, uv, col } = m;
+    const out = new Mesher();
     for (let i = 0; i < pos.length / 3; i += 3) {
       const vert = (k) => [pos[k * 3], pos[k * 3 + 1], pos[k * 3 + 2], uv[k * 2], uv[k * 2 + 1], col[k * 3], col[k * 3 + 1], col[k * 3 + 2]];
-      const tri = [vert(i), vert(i + 1), vert(i + 2)];
-      for (const v of (this.cut(tri) ?? [tri]).flat()) {
-        m.pos.push(v[0], v[1], v[2]);
-        m.uv.push(v[3], v[4]);
-        m.col.push(v[5], v[6], v[7]);
+      const left = this.#maybe(pos, i * 3, i * 3 + 3, i * 3 + 6) ? this.cut([vert(i), vert(i + 1), vert(i + 2)]) : null;
+      if (!left) {
+        for (let k = i * 3; k < i * 3 + 9; k++) out.pos.push(pos[k]);
+        for (let k = i * 2; k < i * 2 + 6; k++) out.uv.push(uv[k]);
+        for (let k = i * 3; k < i * 3 + 9; k++) out.col.push(col[k]);
+        continue;
+      }
+      for (const v of left.flat()) {
+        out.pos.push(v[0], v[1], v[2]);
+        out.uv.push(v[3], v[4]);
+        out.col.push(v[5], v[6], v[7]);
       }
     }
+    [m.pos, m.uv, m.col] = [out.pos, out.uv, out.col];
   }
 
   /** The same for the terrain mesh ({ pos, normal, index }). */
@@ -272,7 +341,7 @@ export class Trenches {
     const base = pos.length / 3;
     for (let i = 0; i < index.length; i += 3) {
       const tri = [0, 1, 2].map((k) => index[i + k]);
-      const left = this.cut(tri.map((v) => [...pos.subarray(v * 3, v * 3 + 3), ...normal.subarray(v * 3, v * 3 + 3)]));
+      const left = this.#maybe(pos, tri[0] * 3, tri[1] * 3, tri[2] * 3) && this.cut(tri.map((v) => [...pos.subarray(v * 3, v * 3 + 3), ...normal.subarray(v * 3, v * 3 + 3)]));
       if (!left) {
         idx.push(...tri);
         continue;
@@ -307,7 +376,7 @@ export class Trenches {
         for (let i = 0; i < pts.length - 1; i++) {
           if (!deep[i] && !deep[i + 1]) continue;
           const [a, b] = [edge[i], edge[i + 1]];
-          if (this.#inside([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], road)) continue; // opens into another one
+          if (this.#inside([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], road, yAt(...pts[i]))) continue; // opens into another one
           const [ya, yb] = [yAt(...pts[i]), yAt(...pts[i + 1])];
           const [ga, gb] = [heightAt(...a), heightAt(...b)];
           const rail = !covered && Math.max(ga - ya, gb - yb) > 0.8 ? PARAPET : 0.03;
@@ -320,6 +389,11 @@ export class Trenches {
       for (let i = 0; i < pts.length - 1; i++) {
         const [ya, yb] = [yAt(...pts[i]) + CLEARANCE, yAt(...pts[i + 1]) + CLEARANCE];
         for (const [p, y] of [[L[i], ya], [R[i + 1], yb], [R[i], ya], [L[i], ya], [L[i + 1], yb], [R[i + 1], yb]]) m.vert(p[0], y, p[1], 0, 0, color);
+      }
+      for (const i of road.closed) {
+        const y = yAt(...pts[i]);
+        quad(L[i], R[i], y - 0.3, y - 0.3, y + CLEARANCE, y + CLEARANCE);
+        block(L[i], R[i], y - 0.5, y + CLEARANCE);
       }
       for (const i of road.mouths) {
         const y = yAt(...pts[i]) + CLEARANCE;

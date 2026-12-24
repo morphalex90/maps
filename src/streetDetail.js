@@ -241,6 +241,7 @@ export function addTrack(m, pts, yAt, ballast) {
 // --- Road profiles ---------------------------------------------------------------------------
 
 const SMOOTH_R = 15; // meters: half-window of the along-road height smoothing
+const BLOCK = 8; // segments of a profile per bounding box
 const PIN_EASE = 25; // meters over which a road eases from a junction's height to its own
 const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten by the draw lift)
 
@@ -253,7 +254,7 @@ const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten b
  * raiseAt(e, n) = height of the embankment the road runs on, if any.
  * Returns { pts, y, at(e, n), exact(e, n) } with pts densified and lift included.
  */
-export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, raiseAt = null) {
+export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, raiseAt = null, cut = null) {
   const pts = densify(line, 6);
   const s = polylineLengths(pts);
   const L = s[s.length - 1];
@@ -279,11 +280,34 @@ export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, rai
   });
   const raise = pts.map((p) => raiseAt?.(p[0], p[1]) ?? 0); // negative: sunk into a trench
   for (let i = 0; i < y.length; i++) y[i] += raise[i];
+  // At a tile edge the height only depends on what the neighbouring tile knows as well.
+  const last = pts.length - 1;
+  for (const [end, i, j] of [[0, 0, 1], [1, last, last - 1]]) {
+    if (!cut?.ends[end]) continue;
+    const [p, q] = [pts[i], pts[j]];
+    const len = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+    const side = [((p[1] - q[1]) / len) * cut.halfW, ((q[0] - p[0]) / len) * cut.halfW];
+    y[i] = Math.max(heightAt(...p), heightAt(p[0] + side[0], p[1] + side[1]), heightAt(p[0] - side[0], p[1] - side[1])) + raise[i] + lift;
+  }
   const pins = [];
+  const first = new Map(); // where a line meets itself, it has one height
   pts.forEach((p, i) => {
+    const k = `${p}`;
+    if ((i === 0 && cut?.ends[0]) || (i === last && cut?.ends[1])) {
+      pins.push({ i, s: s[i], delta: 0 });
+      return;
+    }
+    if (first.has(k)) {
+      const o = first.get(k);
+      if (!pins.some((q) => q.i === o)) pins.push({ i: o, s: s[o], delta: 0 });
+      pins.push({ i, s: s[i], delta: y[o] + pins.find((q) => q.i === o).delta - y[i] });
+      return;
+    }
+    first.set(k, i);
     const h = pinAt(p);
     if (h !== null) pins.push({ i, s: s[i], delta: h + lift - y[i] });
   });
+  pins.sort((a, b) => a.i - b.i);
   if (pins.length) {
     let k = 0; // pins[k - 1] is the last pin at or before vertex i
     for (let i = 0; i < pts.length; i++) {
@@ -322,6 +346,18 @@ export function profileSampler(pts, ys, near) {
     const t = Math.max(0, Math.min(1, ((e - a[0]) * dx + (n - a[1]) * dy) / len2));
     return [(e - a[0] - dx * t) ** 2 + (n - a[1] - dy * t) ** 2, t];
   };
+  const boxes = []; // min e, max e, min n, max n of every BLOCK segments
+  for (let i = 0; i < n1; i += BLOCK) {
+    const box = [Infinity, -Infinity, Infinity, -Infinity];
+    for (let j = i; j <= Math.min(n1, i + BLOCK); j++) {
+      const [e, n] = pts[j];
+      if (e < box[0]) box[0] = e;
+      if (e > box[1]) box[1] = e;
+      if (n < box[2]) box[2] = n;
+      if (n > box[3]) box[3] = n;
+    }
+    boxes.push(...box);
+  }
   return (e, n) => {
     let best = Infinity;
     let bi = 0;
@@ -333,7 +369,14 @@ export function profileSampler(pts, ys, near) {
       }
     };
     scan(last - 3, last + 4);
-    if (best > near2) scan(0, n1);
+    if (best > near2) {
+      // Anywhere on the line, skipping the blocks that are farther away than what we have.
+      for (let k = 0, i = 0; i < n1; k += 4, i += BLOCK) {
+        const de = Math.max(boxes[k] - e, 0, e - boxes[k + 1]);
+        const dn = Math.max(boxes[k + 2] - n, 0, n - boxes[k + 3]);
+        if (de * de + dn * dn < best) scan(i, i + BLOCK);
+      }
+    }
     last = bi;
     return ys[bi] + (ys[bi + 1] - ys[bi]) * bt;
   };
@@ -456,9 +499,9 @@ export class Occupancy {
     return hit;
   }
 
-  /** On the carriageway of a street, or within `margin` of it (paths and railways don't count). */
+  /** On the carriageway of a street, or within `margin` of it (narrow paths and railways don't count). */
   onCarRoad(p, margin = 0) {
-    const road = this.nearestRoad(p, 12, (s) => s.info?.road);
+    const road = this.nearestRoad(p, 12, (s) => s.info?.road || s.halfW >= 2);
     return !!road && road.dist < road.halfW + margin;
   }
 

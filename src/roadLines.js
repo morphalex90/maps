@@ -8,6 +8,8 @@ export const ROAD_WIDTH = {
 };
 export const PATH_WIDTH = { pedestrian: 5, footway: 2, cycleway: 2, steps: 2, path: 1.6, bridleway: 2 };
 
+export const TUNNEL_H = 4.5; // meters from a tunnel's road surface to its ceiling
+
 /**
  * What a `transportation` line is, or null when nothing is drawn for it. Car tunnels are kept, whether
  * they run below ground or through a building; everything else underground is not.
@@ -67,7 +69,7 @@ export function clipLine(line, E) {
         else t1 = Math.min(t1, r);
       }
     }
-    if (!ok || t0 > t1) {
+    if (!ok || t0 >= t1) { // outside, or only touching the edge
       cur = null;
       continue;
     }

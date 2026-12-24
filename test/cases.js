@@ -1,0 +1,35 @@
+// Places the tests look at. Drives are stretches of road [x1, z1, x2, z2] in meters from `at`
+// (x = east, z = south); `low` starts in a trench, `y` is the height the car must end at (± 1 m).
+export const CASES = [
+  { name: 'london', at: [51.5085, -0.116] },
+  { name: 'nyc', at: [40.7075, -73.999] },
+  { name: 'la', at: [34.056, -118.2468] },
+  { name: 'tokyo', at: [35.6595, 139.7005] },
+  { name: 'milan', at: [45.486, 9.204], drives: [
+    { line: [-384.3, -935.8, -399.8, -912.5], low: true },
+    { line: [-208.1, -809, -195.5, -835.2], low: true },
+    { line: [1279.9, -1356.4, 1284.9, -1378], low: true },
+  ] },
+  { name: 'bologna', at: [44.4949, 11.3426] },
+  { name: 'paris', at: [48.8606, 2.3376] },
+  { name: 'venice', at: [45.4375, 12.3358] },
+  { name: 'pianoro', at: [44.3779344, 11.3402009], drives: [
+    { line: [95, 28, -29, -9], y: 160.4 }, // Via del Fiffo, under the railway
+    { line: [-90, -26, 29, 8], y: 161.1 },
+    { line: [-10, 40, -10, -30], y: 165.6 }, // and across the ground above it
+  ] },
+  { name: 'lyon', at: [45.764, 4.8357], drives: [
+    { line: [-706, -1037, -608, -1026], low: true, y: 187.6 }, // Tunnel de la Croix-Rousse, 65 m below the hill
+    { line: [-192, -983, -80, -972], low: true, y: 190.9 }, // across a tile edge underground
+    { line: [431, -343, 426, -389], low: true }, // a ramp across a tile edge
+  ] },
+  { name: 'la-bridges', at: [34.056, -118.248], measure: false, drives: [
+    { line: [-62.4, -404.5, -69.3, -418.3] },
+    { line: [-384.5, -209, -349.4, -181.5] },
+    { line: [248.8, -365.2, 215.6, -326.4] },
+  ] },
+  { name: 'waterloo-bridge', at: [51.5045, -0.113], measure: false, drives: [
+    { line: [-81.1, -107.6, -135, -203.2] },
+    { line: [-163.7, -257.8, -294.9, -492.6] },
+  ] },
+];
