@@ -75,6 +75,28 @@ export async function fetchHeightmap(z, x, y) {
   return { grid, wide };
 }
 
+/**
+ * Raw heights over two adjacent tiles, the same whichever of them asks: (east, north) => meters, or
+ * null when unavailable. a, b: { x, y, bounds }, west or north one first.
+ */
+export async function pairHeights(z, a, b) {
+  const maps = await Promise.all([a, b].map((t) => fetchPixels(z, t.x, t.y)));
+  if (!maps[0] || maps[0].length !== maps[1]?.length) return null;
+  const N = Math.round(Math.sqrt(maps[0].length));
+  const beside = a.y === b.y;
+  const [W, H] = beside ? [2 * N, N] : [N, 2 * N];
+  const { minE, maxN } = a.bounds;
+  const { maxE, minN } = b.bounds;
+  const at = (i, j) => (beside ? maps[i >= N ? 1 : 0][j * N + (i % N)] : maps[j >= N ? 1 : 0][(j % N) * N + i]);
+  return (e, n) => {
+    const u = Math.min(W - 1, Math.max(0, ((e - minE) / (maxE - minE)) * W - 0.5));
+    const v = Math.min(H - 1, Math.max(0, ((maxN - n) / (maxN - minN)) * H - 0.5));
+    const [i, j] = [Math.min(W - 2, Math.floor(u)), Math.min(H - 2, Math.floor(v))];
+    const [fu, fv] = [u - i, v - j];
+    return (at(i, j) * (1 - fu) + at(i + 1, j) * fu) * (1 - fv) + (at(i, j + 1) * (1 - fu) + at(i + 1, j + 1) * fu) * fv;
+  };
+}
+
 const BED = 0.8; // meters the lake/river bed is drawn below the water
 const BIG = 200; // samples of open water that give a lake its level
 

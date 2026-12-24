@@ -1,0 +1,88 @@
+// Decoding of the vector tiles' road lines (tile units, y down), shared by the tile builder and by
+// the seams it solves together with a neighbouring tile.
+
+// OpenMapTiles transportation class -> road width (m). Missing = not drawn.
+export const ROAD_WIDTH = {
+  motorway: 14, trunk: 12, primary: 10, secondary: 9, tertiary: 8,
+  minor: 6, service: 3.6, track: 3, busway: 6, raceway: 8,
+};
+export const PATH_WIDTH = { pedestrian: 5, footway: 2, cycleway: 2, steps: 2, path: 1.6, bridleway: 2 };
+
+/**
+ * What a `transportation` line is, or null when nothing is drawn for it. Car tunnels are kept, whether
+ * they run below ground or through a building; everything else underground is not.
+ */
+export function classifyLine({ class: cls, subclass, brunnel, ramp, layer, service, indoor }) {
+  const rail = cls === 'rail' || (cls === 'transit' && subclass !== 'subway');
+  const foot = cls === 'path' || cls === 'pier';
+  const tunnel = brunnel === 'tunnel';
+  let width = rail ? 3.4 : cls === 'pier' ? 3 : foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
+  if (!width || indoor || (tunnel && rail) || (foot && layer < 0)) return null;
+  const aisle = cls === 'service' && service === 'parking_aisle';
+  if (aisle) width = 5;
+  else if (ramp) width *= 0.7;
+  return { width, rail, foot, tunnel, aisle, bridge: brunnel === 'bridge', kind: rail ? 'rail' : foot ? 'foot' : 'road' };
+}
+
+const onEdge = (q, E) => q.x >= 0 && q.y >= 0 && q.x <= E && q.y <= E && (q.x === 0 || q.y === 0 || q.x === E || q.y === E);
+
+/** Line with a vertex added wherever it crosses the tile's edge: { line, crossings: indices }. */
+export function splitAtEdges(raw, E) {
+  const line = [raw[0]];
+  const crossings = [];
+  for (let i = 1; i < raw.length; i++) {
+    const [a, b] = [raw[i - 1], raw[i]];
+    const cuts = [];
+    for (const [k, v] of [['x', 0], ['x', E], ['y', 0], ['y', E]]) {
+      if ((a[k] - v) * (b[k] - v) >= 0) continue;
+      const q = lerp(a, b, (v - a[k]) / (b[k] - a[k]));
+      const other = k === 'x' ? q.y : q.x;
+      if (other >= 0 && other <= E) cuts.push([(v - a[k]) / (b[k] - a[k]), q]);
+    }
+    for (const [, q] of cuts.sort((p, r) => p[0] - r[0])) crossings.push(line.push(q) - 1);
+    line.push(b);
+    if (i < raw.length - 1 && onEdge(b, E)) crossings.push(line.length - 1);
+  }
+  return { line, crossings };
+}
+
+/** Liang–Barsky clip of a polyline to the square [0, E]; returns the inside pieces. */
+export function clipLine(line, E) {
+  const pieces = [];
+  let cur = null;
+  for (let i = 0; i < line.length - 1; i++) {
+    const a = line[i];
+    const b = line[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    let t0 = 0;
+    let t1 = 1;
+    let ok = true;
+    for (const [p, q] of [[-dx, a.x], [dx, E - a.x], [-dy, a.y], [dy, E - a.y]]) {
+      if (p === 0) {
+        if (q < 0) ok = false;
+      } else {
+        const r = q / p;
+        if (p < 0) t0 = Math.max(t0, r);
+        else t1 = Math.min(t1, r);
+      }
+    }
+    if (!ok || t0 > t1) {
+      cur = null;
+      continue;
+    }
+    const pa = t0 > 0 ? lerp(a, b, t0) : a;
+    const pb = t1 < 1 ? lerp(a, b, t1) : b;
+    if (!cur || t0 > 0) {
+      cur = [pa];
+      pieces.push(cur);
+    }
+    cur.push(pb);
+    if (t1 < 1) cur = null;
+  }
+  return pieces;
+}
+
+export function lerp(a, b, t) {
+  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+}

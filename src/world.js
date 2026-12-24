@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { makeProjection, closestOnSegment } from './geo.js';
 import { SegmentGrid } from './grid.js';
 
-const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
 import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
 import { buildSignMeshes, buildShopSigns } from './signs.js';
 import { buildProps } from './props.js';
@@ -15,6 +14,9 @@ const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const LOAD_DIST = 600; // load tiles within this many meters of the car
 const UNLOAD_DIST = 1500; // drop tiles farther than this
 const WORKERS = 2;
+
+const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
+const TRENCH = 1; // meters below the terrain from which a road lies in a trench
 
 export class World {
   labels = [];
@@ -121,7 +123,7 @@ export class World {
 
     if (!buffer?.byteLength) buffer = null;
     // The worker also fetches the terrain heightmap, so empty tiles (sea) still get ground.
-    const result = await this.run({ z: TILE_ZOOM, x: tx, y: ty, buffer, origin: this.origin }, buffer ? [buffer] : []);
+    const result = await this.run({ z: TILE_ZOOM, x: tx, y: ty, buffer, origin: this.origin, tileUrl: this.tileUrl }, buffer ? [buffer] : []);
     if (this.chunks.get(key) !== marker) {
       result.minimap?.bitmap.close(); // unloaded while we were working
       return;
@@ -261,12 +263,16 @@ export class World {
   groundAt(x, z, currentY = Infinity) {
     const terrain = this.heightAt(x, z);
     let road = -Infinity;
+    let edge = -Infinity; // beside or past the end of a road in a trench: only counts off every road
     this.#decksAt('surfaceGrid', x, z, (deck, d, halfW) => {
       if (d > halfW + EDGE_BLEND) return;
       const t = Math.max(0, d - halfW) / EDGE_BLEND;
       const y = deck + (terrain - deck) * t;
-      if (y > road && y <= currentY + 1.2) road = y;
+      if (y > currentY + 1.2) return;
+      if (t > 0 && terrain - deck > TRENCH) edge = Math.max(edge, y);
+      else road = Math.max(road, y);
     });
+    if (road === -Infinity) road = edge;
     let y = road > -Infinity ? road : terrain;
     this.#decksAt('bridgeGrid', x, z, (deck, d, halfW) => {
       if (d <= halfW && deck > y && deck <= currentY + 1.2) y = deck;

@@ -121,6 +121,24 @@ export function surfaceUnder(p, profiled) {
   return best ? best.exactY(p[0], p[1]) - best.lift : null;
 }
 
+/**
+ * Builds crossed(p, dir, layer) = level (0 = ground) of the highest road or railway passing under a
+ * deck of that layer at p, or null. Lines merging at a shallow angle don't count.
+ */
+export function crossingLevels(groundLines, bridgeLines) {
+  const index = new LineIndex();
+  for (const l of groundLines) index.add(l.pts, 0);
+  for (const l of bridgeLines) if (l.kind !== 'foot') index.add(l.pts, Math.max(1, l.layer ?? 1));
+  return (p, d, layer) => {
+    let level = null;
+    index.near(p, 7, (seg, across, along) => {
+      if (seg.data >= layer || across > 7 || along < 0 || along > seg.len) return;
+      if (Math.abs(d[0] * seg.dir[1] - d[1] * seg.dir[0]) > 0.35) level = Math.max(level ?? 0, seg.data);
+    });
+    return level;
+  };
+}
+
 // --- Bridges ---------------------------------------------------------------------------------
 
 const LEVEL_H = 5.5; // clearance per OSM layer
@@ -128,13 +146,15 @@ const HEADROOM = 5.3; // deck surface above a road or railway it crosses
 const GRADE = { road: 0.07, rail: 0.04, foot: 0.2 }; // steepest climb of a deck above the line between its banks
 const MAX_RAISE = 3; // meters a landing may be built up so a short overpass clears what it crosses
 const APPROACH = 0.07; // grade of the embankments leading up to raised landings
-const EDGE_EASE = 150;
 const LAYER_BLEND = 40;
 
 const JOIN = 0.8; // meters
 
-/** Bridge ends that touch another bridge between two of its vertices (dropped by the tiler) share a node there. */
-function joinLooseEnds(lines, groundKeys) {
+/**
+ * Lines ending on another one between two of its vertices (the tiler dropped the one at the junction)
+ * share a vertex there. Ends that are `open` or in endKeys are left alone.
+ */
+export function joinLooseEnds(lines, endKeys = new Set()) {
   const count = new Map();
   for (const l of lines) for (const k of new Set(l.keys)) count.set(k, (count.get(k) ?? 0) + 1);
   const index = new LineIndex();
@@ -142,7 +162,7 @@ function joinLooseEnds(lines, groundKeys) {
   for (const l of lines) {
     for (const [end, i] of [[0, 0], [1, l.pts.length - 1]]) {
       const k = l.keys[i];
-      if (l.open[end] || groundKeys.has(k) || count.get(k) > 1) continue;
+      if (l.open[end] || endKeys.has(k) || count.get(k) > 1) continue;
       const p = l.pts[i];
       let hit = null;
       index.near(p, 1, (s, across, along) => {
@@ -193,9 +213,8 @@ function fillSags(edges) {
  *
  * lines: [{ pts, keys, width, layer, kind ('road' | 'rail' | 'foot'), lift, open: [start, end], edges }], unclipped; keys = one id per vertex.
  * groundKeys: Set of vertex ids used by lines on the ground.
- * edges = vertices on the tile's edge: [{ i, near }], near = meters along the line to a ground end
- * within the buffer both tiles share (Infinity if none). Heights there only depend on what both
- * tiles know, so the two halves of a bridge meet.
+ * edges = vertices on the tile's edge: [{ i, y }], y = height the neighbouring tile has there too, so
+ * the two halves of a bridge meet (undefined if unknown).
  * crossed(p, dir, layer) = level (0 = ground) of the highest road or railway passing under a deck at p, or null.
  * mayRaise(p) = false where a neighbouring tile couldn't know about a raised landing.
  * Sets line.deckAt(e, n). Returns a Map from vertex id to { at: "e,n", y, raise } for every landing:
@@ -227,7 +246,7 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
       const sides = [pts, offsetLine(pts, l.width / 2), offsetLine(pts, -l.width / 2)];
       const ground = pts.map((_, k) => Math.max(...sides.map((q) => heightAt(q[k][0], q[k][1]))));
       const e = { raw: ground, a: node(l.keys[from], raw[0]), b: node(l.keys[i], raw[raw.length - 1]), pts, s, L: s[s.length - 1] || 0.01, c: LEVEL_H * Math.max(1, l.layer || 1), lift: l.lift, kind: l.kind, grade: GRADE[l.kind], layer: Math.max(1, l.layer || 1) };
-      for (const q of l.edges) if (q.i === i || q.i === from) (e.border ??= [])[q.i === i ? 1 : 0] = q.near;
+      for (const q of l.edges) if (q.y !== undefined && (q.i === i || q.i === from)) Object.assign(q.i === i ? e.b : e.a, { fixed: true, given: q.y });
       e.a.ground = Math.max(e.a.ground, ground[0]);
       e.b.ground = Math.max(e.b.ground, ground[ground.length - 1]);
       e.a.edges.push(e);
@@ -245,14 +264,15 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
 
   // Highest each deck can be, climbing at its grade from the landings (`from` = the nearest one).
   const climbFromLandings = () => {
-    for (const v of nodes.values()) [v.cap, v.from] = v.dist === 0 ? [v.ground + v.raise, v] : [Infinity, null];
-    const queue = [...nodes.values()].filter((v) => v.from);
+    const known = (v) => v.dist === 0 || v.given !== undefined;
+    for (const v of nodes.values()) [v.cap, v.from] = v.given !== undefined ? [v.given, null] : v.dist === 0 ? [v.ground + v.raise, v] : [Infinity, null];
+    const queue = [...nodes.values()].filter(known);
     while (queue.length) {
       const v = queue.shift();
       for (const e of v.edges) {
         const o = e.a === v ? e.b : e.a;
         const cap = v.cap + e.L * e.grade;
-        if (o.dist !== 0 && cap < o.cap - 1e-6) {
+        if (!known(o) && cap < o.cap - 1e-6) {
           [o.cap, o.from] = [cap, v.from];
           queue.push(o);
         }
@@ -281,7 +301,7 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
 
   // Straight lines between the banks: relax the free nodes, each deck pulling by 1 / length.
   for (const v of nodes.values()) {
-    v.base = v.ground + v.raise;
+    v.base = v.given ?? v.ground + v.raise;
     v.c = v.edges.reduce((sum, e) => sum + e.c, 0) / v.edges.length;
   }
   const free = [...nodes.values()].filter((v) => !v.fixed);
@@ -324,17 +344,6 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
     e.deck = e.deck.map((y, i) => Math.max(y, raw[i] + Math.min(0.3, 0.1 * Math.min(s[i], L - s[i]))) + e.lift);
   }
   fillSags(edges);
-  for (const e of edges) {
-    const { L, s, pts, raw } = e;
-    const end = pts.length - 1;
-    const shift = [0, end].map((i, k) => {
-      const near = e.border?.[k];
-      if (near === undefined) return 0;
-      return raw[i] + Math.min(LEVEL_H, near * e.grade) + e.lift - e.deck[i];
-    });
-    const ease = Math.min(EDGE_EASE, L);
-    e.deck = e.deck.map((y, i) => y + shift[0] * Math.max(0, 1 - s[i] / ease) + shift[1] * Math.max(0, 1 - (L - s[i]) / ease));
-  }
   for (const l of lines) {
     const join = (key) => l.parts.flatMap((e, i) => (i ? e[key].slice(1) : e[key]));
     l.deckAt = profileSampler(join('pts'), join('deck'), 0);

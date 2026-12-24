@@ -23,6 +23,7 @@ export const COLORS = {
   apron: c('#8d8f91'),
   taxiway: c('#6a6c70'),
   runway: c('#3f4145'),
+  kerb: c('#a3a19b'),
 };
 
 export const hash01 = (n) => {
@@ -40,6 +41,10 @@ export class Mesher {
     this.pos.push(east, y, -north);
     this.uv.push(u, v);
     this.col.push(color.r, color.g, color.b);
+  }
+
+  append(other) {
+    for (const key of ['pos', 'uv', 'col']) for (const v of other[key]) this[key].push(v);
   }
 
   finish() {

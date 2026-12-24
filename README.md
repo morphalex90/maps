@@ -27,7 +27,10 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 - `src/world.js` – tile streaming, chunk meshes, collision + street-name lookup across tiles
 - `src/tileWorker.js` – decodes a tile, clips to tile edges, builds meshes, signs, labels, minimap image
 - `src/roadNetwork.js` – how roads relate: widths that fit dual carriageways and walls, junctions, bridge decks solved
-  as one network (viaducts stay up across OSM way splits and tile edges)
+  as one network (viaducts stay up across OSM way splits)
+- `src/seams.js` – bridges across a tile edge: solves both tiles together, so the halves meet at the same height
+- `src/underpass.js` – short road tunnels below railways and roads: ramps, trenches cut into the terrain, walls
+- `src/roadLines.js` – which road lines are drawn and how wide, clipping to the tile
 - `src/terrain.js` – heightmap decoding, stitching to neighbouring tiles, height sampling, terrain mesh
 - `src/buildingStyle.js` – infers building style (glass tower, shop, industrial, civic, house, landmark…) from height,
   footprint, POIs, land use and region; pitched roofs for rectilinear and convex footprints

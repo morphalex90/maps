@@ -277,7 +277,8 @@ export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, rai
     }
     return Math.max(sum / wsum, h - DIP) + lift;
   });
-  if (raiseAt) pts.forEach((p, i) => (y[i] += raiseAt(p[0], p[1])));
+  const raise = pts.map((p) => raiseAt?.(p[0], p[1]) ?? 0); // negative: sunk into a trench
+  for (let i = 0; i < y.length; i++) y[i] += raise[i];
   const pins = [];
   pts.forEach((p, i) => {
     const h = pinAt(p);
@@ -295,7 +296,7 @@ export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, rai
       const wp = p ? Math.max(0, 1 - (s[i] - p.s) / PIN_EASE) : 0;
       const wq = q ? Math.max(0, 1 - (q.s - s[i]) / PIN_EASE) : 0;
       const shift = (wp * (p?.delta ?? 0) + wq * (q?.delta ?? 0)) / Math.max(1, wp + wq);
-      y[i] = Math.max(y[i] + shift, need[i] - DIP + lift);
+      y[i] = raise[i] < 0 ? y[i] + shift : Math.max(y[i] + shift, need[i] - DIP + lift);
     }
   }
   // `at` is quick for walking along the line; `exact` finds the true nearest stretch from anywhere.
