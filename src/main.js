@@ -10,6 +10,7 @@ import { StreetLabels } from './labels.js';
 import { initSearch } from './search.js';
 import { deleteLegacyCaches } from './cache.js';
 import { initTouch } from './touch.js';
+import { GAMEPAD_HELP, Gamepads } from './gamepad.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -220,7 +221,20 @@ async function start() {
     },
     { passive: false },
   );
-  canvas.addEventListener('dblclick', () => Object.assign(orbit, { yaw: 0, pitch: DEFAULT_PITCH, dist: DEFAULT_DIST }));
+  const resetView = () => Object.assign(orbit, { yaw: 0, pitch: DEFAULT_PITCH, dist: DEFAULT_DIST });
+  canvas.addEventListener('dblclick', resetView);
+
+  // Browsers only reveal a controller once one of its buttons is pressed.
+  const keyboardHelp = $('help').textContent;
+  const gamepads = new Gamepads({
+    onChange(connected) {
+      $('help').textContent = connected ? GAMEPAD_HELP : keyboardHelp;
+      if (connected) showToast('Controller connected', 'R2 accelerate · L2 brake · left stick steer');
+      else showToast('Controller disconnected', 'Keyboard: WASD / arrows');
+    },
+    onPress: () => audio.start(),
+    onResetView: resetView,
+  });
 
   const fwd = new THREE.Vector3();
   const camTarget = new THREE.Vector3();
@@ -244,15 +258,26 @@ async function start() {
   renderer.setAnimationLoop((time) => {
     timer.update(time);
     const dt = Math.min(timer.getDelta(), 0.05);
-    car.update(dt, input, world);
+    car.update(dt, gamepads.poll(input), world);
+    gamepads.feel(car);
     audio.update(dt, car);
+    car.landingImpact = car.wallImpact = 0;
     streamTimer -= dt;
     if (streamTimer <= 0) {
       streamTimer = 0.5;
       world.update(car.position.x, car.position.z);
     }
 
-    // Back to the chase view after 1.5 s without dragging while driving.
+    // Right stick: circles the car like dragging does.
+    const { look } = gamepads;
+    const looking = look.x !== 0 || look.y !== 0;
+    if (looking) {
+      orbit.yaw -= look.x * 2.8 * dt;
+      orbit.pitch = Math.min(1.45, Math.max(0.02, orbit.pitch + look.y * 1.6 * dt));
+      orbit.idle = 0;
+    }
+
+    // Back to the chase view after 1.5 s without looking around while driving.
     orbit.idle += dt;
     if (!orbit.dragging && orbit.idle > 1.5 && Math.abs(car.speed) > 3) {
       const k = 1 - Math.exp(-dt * 2);
@@ -266,7 +291,7 @@ async function start() {
     const flat = Math.min(roof < Infinity ? 7.5 : Infinity, orbit.dist * Math.cos(orbit.pitch));
     const camY = Math.min(car.position.y + orbit.dist * Math.sin(orbit.pitch), roof - 1.5);
     camTarget.set(car.position.x - Math.sin(a) * flat, camY, car.position.z - Math.cos(a) * flat);
-    camera.position.lerp(camTarget, 1 - Math.exp(-dt * (orbit.dragging ? 25 : 5)));
+    camera.position.lerp(camTarget, 1 - Math.exp(-dt * (orbit.dragging || looking ? 25 : 5)));
     const cam = camera.position;
     let floor = world.groundAt(cam.x, cam.z, car.position.y);
     // Where the tunnel bends the camera would end up in the rock.

@@ -106,10 +106,7 @@ export class CarAudio {
     set(this.squeal.frequency, 950 + 250 * skid + Math.sin(t * 23) * 40, 0.02);
 
     // Landing thump: a short low knock, louder for harder landings.
-    if (car.landingImpact > 0) {
-      this.thump(Math.min(1, car.landingImpact / 10));
-      car.landingImpact = 0;
-    }
+    if (car.landingImpact > 0) this.thump(Math.min(1, car.landingImpact / 10));
 
     // Turbo whistle follows boost; a sudden drop in boost opens the blow-off valve ("pssh").
     const spool = car.spool ?? 0;

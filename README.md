@@ -15,6 +15,10 @@ http://localhost:5173/?lat=40.7580&lon=-73.9855   # Times Square
 
 Controls: WASD / arrows drive, Space handbrake, Shift/N nitrous, C change car, T traction & stability control, R respawn, +/− minimap zoom, / search.
 
+PS5 controller (USB or Bluetooth; press any button to wake it up): R2 accelerate, L2 brake / reverse, left stick steer,
+□ handbrake, ✕ nitrous, ○ change car, △ respawn, right stick look around (R3 resets the view), d-pad ↑↓ minimap zoom,
+← radio, → traction & stability control, Options mute. Xbox and other controllers with the standard layout work too.
+
 ## How it works
 
 Map data streams in as [OpenFreeMap](https://openfreemap.org) vector tiles (OpenMapTiles schema, zoom 14,
@@ -44,6 +48,7 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
   streets, since the tiles have no street-parking data) and placement of lamps, trees and furniture away from roads
 - `src/props.js` – low-poly props (lamps, trees, parked cars, bus/tram stops, metro signs, bins, bollards, traffic lights…),
   one `InstancedMesh` per type per tile
+- `src/gamepad.js` – controller input merged with keyboard / touch, vibration
 - `src/minimap.js`, `src/labels.js`, `src/search.js` (Photon geocoder), `src/car.js`, `src/main.js`
 
 ## Tests

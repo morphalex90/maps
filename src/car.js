@@ -106,7 +106,8 @@ export class Car {
   airPitch = 0;
   airRoll = 0;
   airTime = 0;
-  landingImpact = 0;
+  landingImpact = 0; // m/s, of this frame (cleared by the main loop)
+  wallImpact = 0; // the same for walls
   lastGear = 1;
 
   constructor(spec = CARS[0]) {
@@ -484,30 +485,36 @@ export class Car {
       this.vx *= 1 - Math.min(0.15, (impact - 5) * 0.02);
       this.vy *= 0.8;
     }
-    this.landingImpact = impact; // read (and cleared) by the audio
+    this.landingImpact = impact; // for sound and vibration
   }
 
-  /** Keyboard -> smoothed throttle, brake, steering and gear selection. */
+  /**
+   * Input -> smoothed throttle, brake, steering and gear selection. Keys are on / off; a controller
+   * adds analog `throttle` and `brake` (0..1) and `steer` (-1..1, positive to the left).
+   */
   controls(h, input) {
     const S = this.spec;
     const moving = Math.abs(this.vx) > 0.8;
-    // Forward key: accelerate (or brake when rolling backwards). Back key: brake, then reverse.
+    const gas = input.forward ? 1 : input.throttle ?? 0;
+    const back = input.back ? 1 : input.brake ?? 0;
+    // Forward: accelerate (or brake when rolling backwards). Back: brake, then reverse.
     let wantThrottle = 0;
     let wantBrake = 0;
-    if (input.forward) {
-      if (this.gear < 0 && moving) wantBrake = 1;
+    if (gas > 0) {
+      if (this.gear < 0 && moving) wantBrake = gas;
       else {
         if (this.gear < 0) this.gear = 1;
-        wantThrottle = 1;
+        wantThrottle = gas;
+        if (this.vx > 0.8) wantBrake = input.brake ?? 0; // both triggers: braking on the throttle
       }
-    } else if (input.back) {
-      if (this.gear > 0 && this.vx > 0.8) wantBrake = 1;
+    } else if (back > 0) {
+      if (this.gear > 0 && this.vx > 0.8) wantBrake = back;
       else {
         this.gear = -1;
-        wantThrottle = 0.7;
+        wantThrottle = 0.7 * back;
       }
     }
-    if (!input.forward && !input.back && !moving && this.gear < 0) this.gear = 1;
+    if (!gas && !back && !moving && this.gear < 0) this.gear = 1;
     const ramp = (cur, target, up, down) => (target > cur ? Math.min(target, cur + up * h) : Math.max(target, cur - down * h));
     this.pedal = wantThrottle;
     this.throttle = ramp(this.throttle, wantThrottle, 4, 8);
@@ -518,7 +525,8 @@ export class Car {
     // The handbrake allows full lock for slides.
     const v = Math.abs(this.vx);
     const lock = input.handbrake ? S.MAX_STEER : Math.min(S.MAX_STEER, (S.WHEELBASE * S.MU_FRONT * G) / Math.max(v * v, 1) + PEAK_SLIP);
-    const target = ((input.left ? 1 : 0) - (input.right ? 1 : 0)) * lock;
+    const keys = (input.left ? 1 : 0) - (input.right ? 1 : 0);
+    const target = (keys || (input.steer ?? 0)) * lock;
     const rate = target === 0 || Math.sign(target) !== Math.sign(this.steer) ? STEER_RETURN : STEER_SPEED;
     this.steer = ramp(this.steer, target, rate * (0.4 + 0.6 * lock / S.MAX_STEER), rate);
     const fade = Math.max(0, Math.min(1, (v - REAR_STEER_FROM) / 8));
@@ -665,6 +673,7 @@ export class Car {
     const pL = this.vy + this.yawRate * offset;
     const closing = pF * nF + pL * nL;
     if (closing >= 0) return; // already separating
+    this.wallImpact = Math.max(this.wallImpact, -closing); // for vibration
     const normalLever = offset * nL;
     const jn = (-(1 + RESTITUTION) * closing) / (1 / S.MASS + (normalLever * normalLever) / S.INERTIA);
     const sliding = pF * tF + pL * tL;
