@@ -12,6 +12,15 @@ export const COLORS = {
   park: c('#7fa65a'),
   wood: c('#557a3c'),
   water: c('#4f86b8'),
+  sand: c('#d9c998'),
+  rock: c('#9b968d'),
+  ice: c('#e8eff3'),
+  farmland: c('#a9ac6b'),
+  wetland: c('#6f8f66'),
+  pitch: c('#6fae62'),
+  apron: c('#8d8f91'),
+  taxiway: c('#6a6c70'),
+  runway: c('#3f4145'),
 };
 
 export const hash01 = (n) => {
@@ -78,6 +87,21 @@ export function fillPolygon(m, { outer, holes }, y, color, maxEdge = 0) {
 
 const d2 = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
 
+const MIN_EDGE = 2;
+const MAX_BEND = 0.04;
+
+/** Does the surface stray from the flat triangle by more than MAX_BEND (at edge midpoints or centre)? */
+function bends(a, b, c, yAt) {
+  const [ya, yb, yc] = [yAt(a[0], a[1]), yAt(b[0], b[1]), yAt(c[0], c[1])];
+  const off = (e, n, y) => Math.abs(yAt(e, n) - y) > MAX_BEND;
+  return (
+    off((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (ya + yb) / 2) ||
+    off((b[0] + c[0]) / 2, (b[1] + c[1]) / 2, (yb + yc) / 2) ||
+    off((c[0] + a[0]) / 2, (c[1] + a[1]) / 2, (yc + ya) / 2) ||
+    off((a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (ya + yb + yc) / 3)
+  );
+}
+
 /** Emits a CCW triangle, recursively halving its longest edge while longer than maxEdge. */
 function emitTriangle(m, a, b, c, yAt, color, maxEdge, depth) {
   if (maxEdge > 0 && depth < 12) {
@@ -85,7 +109,8 @@ function emitTriangle(m, a, b, c, yAt, color, maxEdge, depth) {
     const bc = d2(b, c);
     const ca = d2(c, a);
     const longest = Math.max(ab, bc, ca);
-    if (longest > maxEdge * maxEdge) {
+    // Also split shorter edges where the ground bends below them, or it would poke through.
+    if (longest > maxEdge * maxEdge || (longest > MIN_EDGE * MIN_EDGE && bends(a, b, c, yAt))) {
       // Split the longest edge at its midpoint; both halves keep CCW order.
       if (longest === ab) {
         const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
@@ -111,7 +136,32 @@ function emitTriangle(m, a, b, c, yAt, color, maxEdge, depth) {
  * Texture mapping: u = distance along the wall / uSpacing, v = (y - vOrigin) / floorH,
  * so one texture tile = one window bay of one floor. `plain` samples a window-free texel.
  */
-export function addWalls(m, rings, bottom, top, color, { uSpacing = 4, floorH = FLOOR_H, vOrigin = bottom, plain = false } = {}) {
+export function addWalls(m, rings, bottom, top, color, { uSpacing = 4, floorH = FLOOR_H, vOrigin = bottom, plain = false, openings = null, openTop = 0 } = {}) {
+  if (openings) {
+    // Archways: below openTop only the stretches between the openings are walled.
+    const split = Math.min(top, Math.max(bottom, openTop));
+    if (split > bottom) wallBand(m, rings, bottom, split, color, { uSpacing, floorH, vOrigin, plain, openings });
+    if (top > split) wallBand(m, rings, split, top, color, { uSpacing, floorH, vOrigin, plain });
+  } else {
+    wallBand(m, rings, bottom, top, color, { uSpacing, floorH, vOrigin, plain });
+  }
+}
+
+/** The parts of 0..1 not covered by the [t0, t1] intervals. */
+export function gaps(intervals) {
+  const out = [];
+  let t = 0;
+  for (const [a, b] of [...intervals].sort((p, q) => p[0] - q[0])) {
+    if (a > t) out.push([t, a]);
+    t = Math.max(t, b);
+  }
+  if (t < 1) out.push([t, 1]);
+  return out;
+}
+
+const WHOLE = [[0, 1]];
+
+function wallBand(m, rings, bottom, top, color, { uSpacing, floorH, vOrigin, plain, openings = null }) {
   const v0 = plain ? 0.02 : (bottom - vOrigin) / floorH;
   const v1 = plain ? 0.02 : (top - vOrigin) / floorH;
   const spacing = plain ? Infinity : uSpacing;
@@ -120,16 +170,40 @@ export function addWalls(m, rings, bottom, top, color, { uSpacing = 4, floorH = 
     for (let i = 0; i < ring.length; i++) {
       const a = ring[i];
       const b = ring[(i + 1) % ring.length];
-      const ua = u / spacing;
-      u += Math.hypot(b[0] - a[0], b[1] - a[1]);
-      const ub = u / spacing;
-      m.vert(a[0], bottom, a[1], ua, v0, color);
-      m.vert(b[0], bottom, b[1], ub, v0, color);
-      m.vert(b[0], top, b[1], ub, v1, color);
-      m.vert(a[0], bottom, a[1], ua, v0, color);
-      m.vert(b[0], top, b[1], ub, v1, color);
-      m.vert(a[0], top, a[1], ua, v1, color);
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const cut = openings?.(a, b);
+      for (const [t0, t1] of cut?.length ? gaps(cut) : WHOLE) {
+        const p = t0 === 0 ? a : [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+        const q = t1 === 1 ? b : [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+        const ua = (u + len * t0) / spacing;
+        const ub = (u + len * t1) / spacing;
+        m.vert(p[0], bottom, p[1], ua, v0, color);
+        m.vert(q[0], bottom, q[1], ub, v0, color);
+        m.vert(q[0], top, q[1], ub, v1, color);
+        m.vert(p[0], bottom, p[1], ua, v0, color);
+        m.vert(q[0], top, q[1], ub, v1, color);
+        m.vert(p[0], top, p[1], ua, v1, color);
+      }
+      u += len;
     }
+  }
+}
+
+/** Distance from the start to every vertex of a polyline. */
+export function polylineLengths(pts) {
+  const s = [0];
+  for (let i = 1; i < pts.length; i++) s.push(s[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  return s;
+}
+
+/** Half disc rounding off the end of a strip: p = end point, d = unit direction pointing out of it. */
+export function addEndCap(m, p, d, radius, y, color) {
+  const at = (a) => [p[0] + radius * (d[0] * Math.cos(a) - d[1] * Math.sin(a)), p[1] + radius * (d[1] * Math.cos(a) + d[0] * Math.sin(a))];
+  const N = 6;
+  for (let i = 0; i < N; i++) {
+    const a = at(-Math.PI / 2 + (Math.PI * i) / N);
+    const b = at(-Math.PI / 2 + (Math.PI * (i + 1)) / N);
+    for (const q of [p, a, b]) m.vert(q[0], y, q[1], 0, 0, color);
   }
 }
 

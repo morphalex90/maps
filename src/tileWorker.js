@@ -5,19 +5,20 @@ import { PbfReader } from 'pbf';
 import { Color } from 'three';
 import { makeProjection, signedArea, pointInRing } from './geo.js';
 import { tileToLonLat, tileBounds } from './tilemath.js';
-import { Mesher, addWalls, addRibbon, fillPolygon, densify, COLORS, hash01 } from './meshing.js';
-import { PALETTES, POI_KIND, INDUSTRIAL_LANDUSE, COMMERCIAL_LANDUSE, classify, orientedBox, addHipRoof, pick } from './buildingStyle.js';
+import { Mesher, addWalls, addRibbon, addEndCap, fillPolygon, densify, offsetLine, gaps, COLORS, hash01 } from './meshing.js';
+import { PALETTES, POI_KIND, ZONE_KIND, classify, regionAt, pitchedRoof, pick } from './buildingStyle.js';
 import { placeSigns } from './signPlacement.js';
-import { fetchHeightmap, makeHeightSampler, buildTerrainMesh } from './terrain.js';
+import { fetchHeightmap, wideBounds, makeHeightSampler, buildTerrainMesh } from './terrain.js';
 import {
-  Occupancy, addRoadMarkings, addZebra, addTrack, bridgeProfile, addBridgeStructure, roadProfile, addRoadSkirts,
+  Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
+import { LineIndex, fitWidth, onOtherRoad, surfaceUnder, solveBridges } from './roadNetwork.js';
 
 // OpenMapTiles transportation class -> road width (m). Missing = not drawn.
 const ROAD_WIDTH = {
   motorway: 14, trunk: 12, primary: 10, secondary: 9, tertiary: 8,
-  minor: 6, service: 4, track: 3, busway: 6, raceway: 8,
+  minor: 6, service: 3.6, track: 3, busway: 6, raceway: 8,
 };
 const PATH_WIDTH = { pedestrian: 5, footway: 2, cycleway: 2, steps: 2, path: 1.6, bridleway: 2 };
 const NO_SPAWN = new Set(['service', 'track', 'raceway']);
@@ -35,7 +36,17 @@ const PROP_STRIDE = 8;
 const FURNITURE_COLLISION = { busStop: [1.7, 0.9], bollard: [0.15, 0.15], phone: [0.5, 0.5], recycling: [1.8, 0.6] };
 
 // Height above the terrain for draped layers (meters), stacked so they don't z-fight.
-const LIFT = { water: 0.08, park: 0.1, wood: 0.1, plaza: 0.14, foot: 0.18, road: 0.22 };
+const LIFT = {
+  farmland: 0.05, wetland: 0.05, sand: 0.05, rock: 0.05, ice: 0.05, water: 0.07, park: 0.08, wood: 0.08,
+  apron: 0.1, pitch: 0.14, plaza: 0.14, taxiway: 0.16, foot: 0.18, runway: 0.19, road: 0.22,
+};
+const LANDCOVER_KIND = { wood: 'wood', grass: 'park', farmland: 'farmland', wetland: 'wetland', sand: 'sand', rock: 'rock', ice: 'ice' };
+const WATERWAY_WIDTH = { river: 10, canal: 6, stream: 2.5, drain: 1.5, ditch: 1 };
+const AEROWAY_WIDTH = { runway: 45, taxiway: 18 };
+const PASSAGE_H = 4.2; // headroom of archways through buildings
+const PASSAGE_MAX = 250; // meters; longer "tunnels" without a layer are real ones
+const SHARED_BAND = 24; // meters either side of a tile edge that both tiles know for certain
+const TILE_BUFFER = 64; // tile units of neighbouring tiles' geometry included past the edge
 const AREA_MAX_EDGE = 12; // split area triangles so they follow terrain
 
 self.onmessage = async ({ data }) => {
@@ -48,10 +59,12 @@ self.onmessage = async ({ data }) => {
 };
 
 async function buildTile({ z, x, y, buffer, origin }) {
-  const heightmap = await fetchHeightmap(z, x, y); // null -> flat
+  const heights = await fetchHeightmap(z, x, y); // null -> flat
+  const heightmap = heights?.grid ?? null;
   const { project } = makeProjection(origin.lat, origin.lon);
+  const region = regionAt(origin);
   const bounds = tileBounds(x, y, project, z);
-  const heightAt = makeHeightSampler(heightmap, bounds);
+  const heightAt = heights ? makeHeightSampler(heights.wide, wideBounds(bounds, heights)) : () => 0;
   const lifted = (dy) => (e, n) => heightAt(e, n) + dy;
   const terrain = heightmap ? buildTerrainMesh(heightmap, bounds) : null;
   const tile = buffer ? new VectorTile(new PbfReader(new Uint8Array(buffer))) : null; // null: empty tile
@@ -64,11 +77,11 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const roads = new Mesher();
   const markings = new Mesher();
   const areas = new Mesher();
-  const collision = [];
+  const collision = []; // walls: ax, az, bx, bz, bottom y, top y
   const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth, line id
   const surfaces = []; // road segments on the ground, same layout (smoothed road height)
   let lineId = 0; // groups the car's deck segments by road line
-  const map = { buildings: [], roads: [], areas: [] }; // minimap primitives
+  const map = { buildings: [], roads: [], areas: [], water: [] }; // minimap primitives
   const named = []; // { name, width, foot, pts }
   const occ = new Occupancy();
   const props = {};
@@ -81,22 +94,24 @@ async function buildTile({ z, x, y, buffer, origin }) {
     (props[type] ??= []).push(p[0], y, -p[1], rot, scale, scaleY, pitch, roll);
   };
   /** Collision square/box (world segments) around a prop. */
-  const addBox = (p, rot, hx, hz) => {
+  const addBox = (p, rot, hx, hz, height = 2) => {
+    const y = heightAt(p[0], p[1]);
     const c = Math.cos(rot);
     const sn = Math.sin(rot);
     const pts = [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]].map(([u, v]) => [p[0] + c * u + sn * v, p[1] + sn * u - c * v]);
     for (let i = 0; i < 4; i++) {
       const a = pts[i];
       const b = pts[(i + 1) % 4];
-      collision.push(a[0], -a[1], b[0], -b[1]);
+      collision.push(a[0], -a[1], b[0], -b[1], y - 1, y + height);
     }
   };
 
   const layer = (name) => tile?.layers[name];
+  const toLocalIn = (l) => (p) => project(tileToLonLat(x + p.x / l.extent, y + p.y / l.extent, z));
   const each = (name, fn) => {
     const l = layer(name);
     if (!l) return;
-    const toLocal = (p) => project(tileToLonLat(x + p.x / l.extent, y + p.y / l.extent, z));
+    const toLocal = toLocalIn(l);
     for (let i = 0; i < l.length; i++) fn(l.feature(i), l.extent, toLocal);
   };
 
@@ -111,47 +126,191 @@ async function buildTile({ z, x, y, buffer, origin }) {
   };
   each('landcover', (f, E, toLocal) => {
     const { class: cls, subclass } = f.properties;
-    if (cls === 'wood') addArea(f, E, toLocal, 'wood');
-    else if (cls === 'grass' || cls === 'farmland') {
-      // Only parks/gardens get trees; plain lawns, meadows and fields stay open.
-      const before = treeAreas.length;
-      addArea(f, E, toLocal, 'park');
-      if (subclass !== 'park' && subclass !== 'garden') treeAreas.length = before;
+    const kind = LANDCOVER_KIND[cls];
+    if (!kind) return;
+    // Only parks/gardens get trees; plain lawns, meadows and fields stay open.
+    const before = treeAreas.length;
+    addArea(f, E, toLocal, kind);
+    if (kind === 'park' && subclass !== 'park' && subclass !== 'garden') treeAreas.length = before;
+  });
+  each('landuse', (f, E, toLocal) => {
+    const { class: cls } = f.properties;
+    if (cls === 'pitch' || cls === 'track') addArea(f, E, toLocal, 'pitch');
+    else if (cls === 'cemetery') addArea(f, E, toLocal, 'park');
+  });
+  const waterPolys = [];
+  each('water', (f, E, toLocal) => {
+    if (f.properties.class === 'swimming_pool' || f.properties.brunnel === 'tunnel') return;
+    const before = map.areas.length;
+    addArea(f, E, toLocal, 'water');
+    for (const a of map.areas.slice(before)) waterPolys.push(a.poly.outer);
+  });
+  // Rivers and canals mapped as lines only (wide ones usually have a water polygon too).
+  each('waterway', (f, E, toLocal) => {
+    const { class: cls, brunnel } = f.properties;
+    const width = WATERWAY_WIDTH[cls];
+    if (!width || f.type !== 2 || brunnel === 'tunnel') return;
+    for (const pts of lines(f, E, toLocal)) {
+      const m = pts[pts.length >> 1];
+      const mid = pts.length === 2 ? [(pts[0][0] + m[0]) / 2, (pts[0][1] + m[1]) / 2] : m;
+      if (waterPolys.some((w) => pointInRing(mid, w))) continue;
+      addRibbon(areas, pts, width, lifted(LIFT.water), COLORS.water);
+      map.water.push({ pts, width });
     }
   });
-  each('water', (f, E, toLocal) => {
-    if (f.properties.class !== 'swimming_pool') addArea(f, E, toLocal, 'water');
+
+  // --- Airports --------------------------------------------------------------------------------
+  const zones = []; // { outer, kind }: land use around buildings
+  each('aeroway', (f, E, toLocal) => {
+    const cls = f.properties.class;
+    if (f.type === 3) {
+      if (cls === 'aerodrome') for (const poly of polygons(f, E, toLocal)) zones.push({ outer: poly.outer, kind: 'airport' });
+      const kind = cls === 'apron' || cls === 'helipad' ? 'apron' : AEROWAY_WIDTH[cls] ? cls : null;
+      if (kind) addArea(f, E, toLocal, kind);
+      return;
+    }
+    const width = AEROWAY_WIDTH[cls];
+    if (!width || f.type !== 2) return;
+    for (const raw of lines(f, E, toLocal)) {
+      const prof = roadProfile(raw, heightAt, width / 2, LIFT[cls]);
+      addRibbon(roads, prof.pts, width, prof.at, COLORS[cls]);
+      addRunwayMarkings(markings, prof.pts, cls, width, (e, n) => prof.at(e, n) + 0.025);
+      for (let i = 0; i < prof.pts.length - 1; i++) {
+        const [a, b] = [prof.pts[i], prof.pts[i + 1]];
+        surfaces.push(a[0], -a[1], prof.y[i] - LIFT[cls], b[0], -b[1], prof.y[i + 1] - LIFT[cls], width / 2, ++lineId);
+      }
+      occ.addRoad(prof.pts, width / 2);
+      map.roads.push({ pts: raw, width, foot: false });
+    }
   });
+
+  // --- Building footprints (drawn further down; roads need to know where the walls are) --------
+  const footprints = []; // { outer, holes, props, seed, cut, whole }
+  const outlines = []; // hidden outlines of buildings that are drawn via their parts
+  each('building', (f, E, toLocal) => {
+    for (const fp of buildingRings(f, E, x, y)) {
+      const local = { ...fp, outer: fp.outer.map(toLocal), holes: fp.holes.map((h) => h.map(toLocal)), props: f.properties };
+      if (signedArea(local.outer) < 0) local.outer.reverse();
+      for (const h of local.holes) if (signedArea(h) > 0) h.reverse();
+      Object.assign(local, ringBox(local.outer));
+      if (f.properties.hide_3d) outlines.push(Object.assign(local, { parts: [] }));
+      else if (fp.mine) footprints.push(local);
+    }
+  });
+  const walled = new LineIndex(); // walls at street level
+  for (const b of footprints) {
+    if ((b.props.render_min_height ?? 0) < 3) for (const ring of [b.outer, ...b.holes]) walled.add([...ring, ring[0]], null);
+  }
 
   // --- Roads, rails, bridges -----------------------------------------------------------------
   const carRoads = []; // { pts, width, cls, oneway, bridge, seed }
   const footways = [];
   const aisles = [];
+  const items = []; // every line to draw, cut to the tile
+  const bridgeLines = [];
+  const groundKeys = new Set(); // tile vertices of lines on the ground: where bridges come down
   each('transportation', (f, E, toLocal) => {
-    const { class: cls, subclass, brunnel, ramp, oneway, layer: lyr, service } = f.properties;
-    if (brunnel === 'tunnel') return;
+    const { class: cls, subclass, brunnel, ramp, oneway, layer: lyr, service, indoor } = f.properties;
+    const foot = cls === 'path';
     if (f.type === 3) {
-      if (cls === 'path' && subclass === 'pedestrian') addArea(f, E, toLocal, 'plaza');
+      if (lyr < 0 || brunnel === 'tunnel') return;
+      if ((foot && (subclass === 'pedestrian' || subclass === 'platform' || subclass === 'footway')) || cls === 'pier') addArea(f, E, toLocal, 'plaza');
       return;
     }
-    const bridge = brunnel === 'bridge';
+    if (f.type !== 2) return;
     const rail = cls === 'rail' || (cls === 'transit' && subclass !== 'subway');
-    const foot = cls === 'path';
+    const bridge = brunnel === 'bridge';
+    const tunnel = brunnel === 'tunnel';
     let width = rail ? 3.4 : foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
-    if (!width) return;
+    if (cls === 'pier') width = 3;
+    // Underground: real tunnels, pedestrian subways, station corridors.
+    if (!width || indoor || (tunnel && (rail || lyr < 0)) || (foot && lyr < 0)) return;
     if (ramp) width *= 0.7;
     const aisle = cls === 'service' && service === 'parking_aisle';
     if (aisle) width = 5;
-    const lift = rail ? (subclass === 'tram' ? LIFT.road : LIFT.foot) : foot ? LIFT.foot : LIFT.road;
+    const lift = rail ? (subclass === 'tram' ? LIFT.road : LIFT.foot) : foot || cls === 'pier' ? LIFT.foot : LIFT.road;
+    const base = {
+      cls, subclass, width, lift, rail, bridge, aisle, foot: foot || cls === 'pier', oneway: oneway ?? 0,
+      level: bridge ? Math.max(1, lyr ?? 1) : 0, minorAccess: cls === 'service' || cls === 'track',
+    };
+    for (const raw of f.loadGeometry()) {
+      if (raw.length < 2) continue;
+      const keys = raw.map((q) => q.x * 65536 + q.y);
+      let deck = null;
+      if (bridge) {
+        const beyond = (q) => q.x <= -TILE_BUFFER || q.y <= -TILE_BUFFER || q.x >= E + TILE_BUFFER || q.y >= E + TILE_BUFFER;
+        const { line, crossings } = splitAtEdges(raw, E);
+        deck = {
+          pts: line.map(toLocal), keys: line.map((q) => q.x * 65536 + q.y), layer: lyr, foot: base.foot, width, lift,
+          extent: E, open: [beyond(raw[0]), beyond(raw[raw.length - 1])], edges: crossings.map((i) => ({ i, line })),
+        };
+        bridgeLines.push(deck);
+      } else {
+        for (const k of keys) groundKeys.add(k);
+      }
+      for (const piece of clipLine(raw, E)) {
+        if (piece.length < 2) continue;
+        const pts = piece.map(toLocal);
+        let passage = false;
+        if (tunnel) {
+          // A tunnel without a layer is a way through a building.
+          let len = 0;
+          for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+          if (len > PASSAGE_MAX) continue;
+          passage = true;
+        }
+        const inner = (q) => q.x > 0 && q.y > 0 && q.x < E && q.y < E;
+        items.push({ ...base, pts, deck, passage, caps: [inner(piece[0]), inner(piece[piece.length - 1])] });
+      }
+    }
+  });
+  const bridgeEnds = new Map();
+  for (const { keys } of bridgeLines) for (const k of new Set(keys)) bridgeEnds.set(k, (bridgeEnds.get(k) ?? 0) + 1);
+  for (const l of bridgeLines) {
+    // Distance from a tile-edge crossing to where this bridge lands, if that's inside the buffer.
+    for (const q of l.edges) {
+      q.near = Infinity;
+      for (const step of [-1, 1]) {
+        let d = 0;
+        for (let i = q.i; i >= 0 && i < l.pts.length; i += step) {
+          if (i !== q.i) d += Math.hypot(l.pts[i][0] - l.pts[i - step][0], l.pts[i][1] - l.pts[i - step][1]);
+          const v = q.line[i];
+          if (Math.max(-v.x, v.x - l.extent, -v.y, v.y - l.extent) >= TILE_BUFFER || d > SHARED_BAND) break;
+          const end = i === 0 || i === l.pts.length - 1;
+          if (end && (groundKeys.has(l.keys[i]) || bridgeEnds.get(l.keys[i]) < 2)) q.near = Math.min(q.near, d);
+        }
+      }
+    }
+  }
+  const landings = solveBridges(bridgeLines, groundKeys, heightAt);
 
-    for (const raw of lines(f, E, toLocal)) {
-      const pts = densify(raw, 6);
-      lineId++;
-      let road = null;
-      const profile = bridge ? bridgeProfile(pts, heightAt, lyr, lift) : null;
-      const ground = profile ? null : roadProfile(pts, heightAt, width / 2, lift);
-      const yAt = profile ? profile.deckAt : ground.at;
-      if (ground && !rail) {
+  const roadIndex = new LineIndex();
+  const carItems = items.filter((r) => !r.foot && !r.rail);
+  for (const r of carItems) roadIndex.add(r.pts, r);
+  const fitted = carItems.map((r) => (r.aisle ? r.width : fitWidth(r, roadIndex, walled)));
+  carItems.forEach((r, i) => (r.width = fitted[i]));
+
+  // Widest first: narrower roads then join the surface of the road they meet.
+  items.sort((a, b) => a.foot - b.foot || b.width - a.width);
+  const profiled = new LineIndex();
+  const passages = new LineIndex();
+  const passageLines = [];
+  const capEnds = (r, pts, yAt, color) => {
+    for (const [end, p, q] of [[0, pts[0], pts[1]], [1, pts[pts.length - 1], pts[pts.length - 2]]]) {
+      const len = Math.hypot(p[0] - q[0], p[1] - q[1]);
+      if (r.caps[end] && len > 1e-6) addEndCap(roads, p, [(p[0] - q[0]) / len, (p[1] - q[1]) / len], r.width / 2, yAt(p[0], p[1]), color);
+    }
+  };
+  for (const r of items) {
+    const { cls, subclass, width, lift, rail, foot, bridge, aisle, oneway, passage } = r;
+    lineId++;
+    const pts = densify(r.pts, 6);
+    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, rail ? undefined : (p) => landings.get(`${p}`) ?? surfaceUnder(p, profiled));
+    const yAt = bridge ? r.deck.deckAt : ground.at;
+    r.yAt = yAt;
+    if (ground) r.exactY = ground.exact;
+    if (ground) {
+      if (!rail) {
         // The car drives on the smoothed road surface, not the raw terrain.
         const gy = ground.y;
         for (let i = 0; i < ground.pts.length - 1; i++) {
@@ -159,57 +318,93 @@ async function buildTile({ z, x, y, buffer, origin }) {
           surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2, lineId);
         }
       }
-
       // Ground lines are level across their width: where the slope falls away, a retaining wall.
-      if (ground) addRoadSkirts(roads, ground.pts, width, ground.at, heightAt);
-      if (rail) {
-        addTrack(roads, pts, yAt, subclass !== 'tram'); // trams run embedded in the street
-      } else {
-        addRibbon(roads, pts, width, yAt, foot ? COLORS.foot : COLORS.road);
-        map.roads.push({ pts, width, foot });
-        if (!foot) {
-          const seed = Math.round(pts[0][0] * 3 + pts[0][1] * 5);
-          road = { pts, width, cls, oneway: oneway ?? 0, bridge, seed, yAt };
-          carRoads.push(road);
-          if (aisle && !bridge) aisles.push(road);
-          addRoadMarkings(markings, pts, { cls, width, oneway }, (e, n) => yAt(e, n) + 0.025);
-        } else if (subclass === 'footway' || subclass === 'cycleway') {
-          footways.push(pts);
-        }
-      }
-      if (profile) {
-        addBridgeStructure(roads, profile, width);
-        const { deck, ground } = profile;
-        let since = 10;
-        for (let i = 0; i < pts.length - 1; i++) {
-          const [ax, an] = pts[i];
-          const [bx, bn] = pts[i + 1];
-          bridges.push(ax, -an, deck[i] - lift, bx, -bn, deck[i + 1] - lift, width / 2, lineId);
-          since += Math.hypot(bx - ax, bn - an);
-          const clear = deck[i] - ground[i];
-          if (since >= 22 && clear > 3 && i > 1 && i < pts.length - 3) {
-            addProp('pillar', pts[i], Math.atan2(bn - an, bx - ax), 1, clear - 0.9, ground[i]);
-            since = 0;
-          }
-        }
-      }
-      // Props stay off every road/rail/path surface (bridges don't block the ground below).
-      if (!bridge) occ.addRoad(pts, width / 2, foot ? null : { width, bridge, road });
-
-      if (!foot && !rail && !bridge && !NO_SPAWN.has(cls)) {
-        pts.forEach((p, i) => {
-          const d = Math.hypot(p[0], p[1]);
-          if (spawn && d >= spawn.d) return;
-          // Face along the road (the way closer to north), not into a kerb or wall.
-          const a = pts[Math.max(0, i - 1)];
-          const b = pts[Math.min(pts.length - 1, i + 1)];
-          let heading = Math.atan2(b[0] - a[0], -(b[1] - a[1])); // car forward = (sin h, cos h) in x/z
-          if (Math.cos(heading - Math.PI) < 0) heading += Math.PI;
-          spawn = { x: p[0], z: -p[1], d, heading };
-        });
+      if (!passage) addRoadSkirts(roads, ground.pts, width, ground.at, heightAt);
+    }
+    if (passage || (ground && !rail && (!foot || subclass === 'pedestrian'))) {
+      // Any street running into a building goes through it, tagged as a passage or not.
+      passages.add(passage ? extend(r.pts, 0.8) : r.pts, { half: width / 2 + 0.4, road: r }, width);
+      passageLines.push(r);
+    }
+    if (rail) {
+      addTrack(roads, pts, yAt, subclass !== 'tram'); // trams run embedded in the street
+    } else {
+      const color = foot ? COLORS.foot : COLORS.road;
+      addRibbon(roads, pts, width, yAt, color);
+      if (!bridge) capEnds(r, pts, yAt, color);
+      map.roads.push({ pts, width, foot });
+      if (ground) profiled.add(ground.pts, r, width / 2);
+      if (!foot) {
+        const seed = Math.round(pts[0][0] * 3 + pts[0][1] * 5);
+        r.road = { pts, width, cls, oneway, bridge: bridge || passage, seed, yAt };
+        carRoads.push(r.road);
+        if (aisle && !bridge && !passage) aisles.push(r.road);
+        addRoadMarkings(markings, pts, { cls, width, oneway }, (e, n) => yAt(e, n) + 0.025, (p) => !onOtherRoad(p, r, roadIndex, 0.2));
+      } else if (!passage && (subclass === 'footway' || subclass === 'cycleway')) {
+        footways.push(pts);
       }
     }
-  });
+    if (bridge) {
+      const deck = pts.map((p) => yAt(p[0], p[1]));
+      const under = pts.map((p) => heightAt(p[0], p[1]));
+      addBridgeStructure(roads, { pts, deckAt: yAt }, width);
+      let since = 10;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [ax, an] = pts[i];
+        const [bx, bn] = pts[i + 1];
+        bridges.push(ax, -an, deck[i] - lift, bx, -bn, deck[i + 1] - lift, width / 2, lineId);
+        since += Math.hypot(bx - ax, bn - an);
+        const clear = deck[i] - under[i];
+        // No pillars standing on a road below.
+        if (since >= 22 && clear > 3 && !onOtherRoad(pts[i], { level: 0 }, roadIndex, -1)) {
+          addProp('pillar', pts[i], Math.atan2(bn - an, bx - ax), 1, clear - 0.9, under[i]);
+          since = 0;
+        }
+      }
+    }
+    // Props stay off every road/rail/path surface (bridges don't block the ground below).
+    if (!bridge) occ.addRoad(pts, width / 2, foot || rail ? null : { width, bridge, road: r.road });
+
+    if (!foot && !rail && !bridge && !passage && !NO_SPAWN.has(cls)) {
+      pts.forEach((p, i) => {
+        const d = Math.hypot(p[0], p[1]);
+        if (spawn && d >= spawn.d) return;
+        // Face along the road (the way closer to north), not into a kerb or wall.
+        const a = pts[Math.max(0, i - 1)];
+        const b = pts[Math.min(pts.length - 1, i + 1)];
+        let heading = Math.atan2(b[0] - a[0], -(b[1] - a[1])); // car forward = (sin h, cos h) in x/z
+        if (Math.cos(heading - Math.PI) < 0) heading += Math.PI;
+        spawn = { x: p[0], z: -p[1], d, heading };
+      });
+    }
+  }
+
+  /** Stretches [t0, t1] of wall a-b that a passage goes through. */
+  const archways = (a, b) => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 0.3) return [];
+    const out = [];
+    const seen = new Set();
+    for (let s = 0; s <= len; s += 10) {
+      const p = [a[0] + (dx * s) / len, a[1] + (dy * s) / len];
+      passages.near(p, 10, (seg) => {
+        if (seen.has(seg)) return;
+        seen.add(seg);
+        const cross = (dx * seg.dir[1] - dy * seg.dir[0]) / len; // sine of the angle between them
+        if (Math.abs(cross) < 0.35) return;
+        const wx = seg.a[0] - a[0];
+        const wy = seg.a[1] - a[1];
+        const u = (wx * seg.dir[1] - wy * seg.dir[0]) / cross; // along the wall
+        const v = (wx * dy - wy * dx) / (len * cross); // along the passage
+        const half = seg.data.half / Math.abs(cross);
+        if (v < 0 || v > seg.len || u + half <= 0 || u - half >= len) return;
+        out.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len)]);
+      });
+    }
+    return out;
+  };
 
   // --- Buildings -------------------------------------------------------------------------
   // POIs: building hints on a grid (kinds + shop names), and street furniture.
@@ -221,12 +416,12 @@ async function buildTile({ z, x, y, buffer, origin }) {
     const kind = Object.keys(POI_KIND).find((k) => POI_KIND[k].has(cls));
     const furn = furnitureType(cls, subclass);
     for (const pt of f.loadGeometry().flat()) {
-      // Tiles repeat their neighbours' POIs in a wide buffer: keep only our own, or they'd float
-      // (terrain sampled past the edge) and miss the roads they should be moved off.
-      if (pt.x < 0 || pt.y < 0 || pt.x > E || pt.y > E) continue;
       const p = toLocal(pt);
-      if (furn) furniture.push({ type: furn, p });
-      if (!kind || subclass === 'viewpoint') continue;
+      // Tiles repeat their neighbours' POIs in a wide buffer: furniture is only placed from our own,
+      // or it'd float (terrain sampled past the edge) and miss the roads it should be moved off.
+      const ours = pt.x >= 0 && pt.y >= 0 && pt.x <= E && pt.y <= E;
+      if (furn && ours) furniture.push({ type: furn, p });
+      if (!kind) continue;
       const key = `${Math.floor(p[0] / POI_CELL)},${Math.floor(p[1] / POI_CELL)}`;
       if (!poiGrid.has(key)) poiGrid.set(key, []);
       poiGrid.get(key).push({ p, kind, name: kind === 'shop' ? name : null });
@@ -250,96 +445,193 @@ async function buildTile({ z, x, y, buffer, origin }) {
     return found;
   };
 
-  // Industrial / commercial land-use zones, tested against building centroids.
-  const zones = [];
   each('landuse', (f, E, toLocal) => {
-    const cls = f.properties.class;
-    const kind = INDUSTRIAL_LANDUSE.has(cls) ? 'industrial' : COMMERCIAL_LANDUSE.has(cls) ? 'commercial' : null;
+    const kind = ZONE_KIND[f.properties.class];
     if (kind) for (const poly of polygons(f, E, toLocal)) zones.push({ outer: poly.outer, kind });
   });
-  const zoneAt = (pt) => zones.find((zn) => pointInRing(pt, zn.outer))?.kind ?? null;
+  // The smallest zone wins: a school inside a commercial district is a school.
+  for (const zn of zones) Object.assign(zn, ringBox(zn.outer), { size: Math.abs(signedArea(zn.outer)) });
+  zones.sort((a, b) => a.size - b.size);
+  const zoneAt = (p) =>
+    zones.find((zn) => p[0] >= zn.x0 && p[0] <= zn.x1 && p[1] >= zn.y0 && p[1] <= zn.y1 && pointInRing(p, zn.outer))?.kind ?? null;
 
-  // Outlines of multi-part buildings (hidden; drawn via their parts) that are landmarks:
-  // their parts inherit the landmark look even when the POI isn't inside that specific part.
-  const landmarkOutlines = [];
-  each('building', (f, E, toLocal) => {
-    if (!f.properties.hide_3d) return;
-    for (const poly of polygons(f, E, toLocal)) {
-      if (poisInside(poly.outer).some((q) => q.kind === 'landmark')) landmarkOutlines.push(poly.outer);
+  // Parts of one building share its data (style, colours, ground level), so they look like one.
+  for (const b of footprints) {
+    b.at = innerPoint(b);
+    b.parent = outlines.find((o) => inFootprint(b.at, o)) ?? null;
+    b.parent?.parts.push(b);
+  }
+  // An outline is hidden on the promise that its parts replace it, but many are only partly
+  // modelled: draw the outline too where its parts leave a hole.
+  for (const o of outlines) {
+    if (!o.mine || !(partCoverage(o) < 0.85)) continue;
+    const low = o.parts.filter((b) => (b.props.render_min_height ?? 0) < 3).map((b) => b.props.render_height ?? 5);
+    const tagged = o.props.render_height ?? 5;
+    footprints.push({ ...o, at: innerPoint(o), parent: o, fill: true, props: { ...o.props, render_min_height: 0, render_height: Math.min(tagged, ...low) } });
+  }
+
+  // Parts left floating where the one below isn't mapped (belfries, lanterns) reach down to it.
+  for (const o of outlines) {
+    for (const b of o.parts) {
+      const min = b.props.render_min_height ?? 0;
+      if (min < 3) continue;
+      const below = o.parts.filter((q) => q !== b && (q.props.render_min_height ?? 0) < min && inFootprint(b.at, q)).map((q) => q.props.render_height ?? 5);
+      if (below.length && Math.max(...below) < min - 0.3) b.props = { ...b.props, render_min_height: Math.max(...below) };
     }
-  });
+  }
 
-  each('building', (f, E, toLocal) => {
-    const p = f.properties;
-    if (p.hide_3d) return; // outline of a building drawn via its parts
+  for (const b of footprints) drawBuilding(b);
+  passageLines.forEach(addPassageLining);
+
+  /** Share of a hidden outline covered by building parts. */
+  function partCoverage(o) {
+    let all = 0;
+    let covered = 0;
+    for (let i = 0; i < 14; i++) {
+      for (let j = 0; j < 14; j++) {
+        const p = [o.x0 + ((i + 0.5) / 14) * (o.x1 - o.x0), o.y0 + ((j + 0.5) / 14) * (o.y1 - o.y0)];
+        if (!inFootprint(p, o)) continue;
+        all++;
+        if (footprints.some((b) => !b.fill && inFootprint(p, b))) covered++;
+      }
+    }
+    return all ? covered / all : 1;
+  }
+
+  /** What a whole building (parts included) is: { style, seed, base }. */
+  function describe(b) {
+    if (b.info) return b.info;
+    const p = b.props;
+    const area = footprintArea(b);
     const min = Math.max(0, p.render_min_height ?? 0);
-    const tagged = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(p.colour ?? '') ? new Color(p.colour) : null;
-    for (const poly of polygons(f, E, toLocal)) {
-      const seed = Math.round(poly.outer[0][0] * 7 + poly.outer[0][1] * 13);
-      const area = Math.abs(signedArea(poly.outer)) - poly.holes.reduce((sum, r) => sum + Math.abs(signedArea(r)), 0);
-      let h = p.render_height ?? 5;
-      // OpenMapTiles uses exactly 5 m when OSM has no height/levels: guess from the footprint size.
-      if (h === 5 && min === 0) h = guessHeight(area, seed);
-      if (h <= min + 0.5) h = min + 0.5;
-      let cx = 0, cy = 0;
-      for (const [e, n] of poly.outer) { cx += e; cy += n; }
-      const centroid = [cx / poly.outer.length, cy / poly.outer.length];
-      const box = !poly.holes.length && poly.outer.length <= 10 && area <= 320 ? orientedBox(poly.outer) : null;
-      const rect = box && area / (4 * box.hu * box.hv) > 0.85 ? box : null;
-      const inside = poisInside(poly.outer);
-      const pois = new Set(inside.map((q) => q.kind));
-      if (area < 20 || landmarkOutlines.some((o) => pointInRing(centroid, o))) pois.add('landmark'); // columns, kiosks, landmark parts
-      const style = classify({ h, min, area, pois, landuse: zoneAt(centroid), rect, seed });
+    let h = p.render_height ?? 5;
+    // OpenMapTiles uses exactly 5 m when OSM has no height/levels: guess from the footprint size
+    // (a split building's area is unknown, but it's big).
+    if (h === 5 && min === 0) h = guessHeight(b.cut ? 2000 : area, b.seed);
+    const inside = poisInside(b.outer);
+    const pois = new Set(inside.map((q) => q.kind));
+    const colour = tagColour(p.colour);
+    // Lowest ground under the footprint; uphill walls just go into the slope.
+    const base = b.outer.reduce((lo, [e, n]) => Math.min(lo, heightAt(e, n)), Infinity);
+    // Typical height of a building made of parts: one tower doesn't turn a palace into a skyscraper.
+    let typical = h;
+    if (b.parts?.length) {
+      const sizes = b.parts.map(footprintArea);
+      typical = b.parts.reduce((sum, q, i) => sum + (q.props.render_height ?? 5) * sizes[i], 0) / sizes.reduce((x1, x2) => x1 + x2, 0);
+    }
+    const style = classify({ h: typical, min, area, pois, zone: zoneAt(innerPoint(b)), colour, region, seed: b.seed });
+    return (b.info = { style, seed: b.seed, base, h, min, area, colour, inside });
+  }
 
-      // Sit on the lowest ground point under the footprint; uphill walls just go into the slope.
-      let base = Infinity;
-      for (const [e, n] of poly.outer) base = Math.min(base, heightAt(e, n));
-      const bottom = base + min;
-      const top = base + h;
-      const rings = [poly.outer, ...poly.holes];
-      // Whole floors: snap the window grid so the top floor isn't cut in half.
-      const floors = (from, to, target) => (to - from) / Math.max(1, Math.round((to - from) / target));
+  function drawBuilding(b) {
+    const own = describe(b);
+    const whole = b.parent ? describe(b.parent) : own;
+    const { base, seed } = whole;
+    let { style } = whole;
+    const { area, min, inside } = own;
+    const h = Math.max(own.h, min + 0.5);
+    // A part can be too small or too high up for the look of the whole building.
+    if (b.parent && area < 25) style = 'plain';
+    else if (style === 'shop' && (min > 1 || h - min < 4)) style = 'apartment';
+    else if (style === 'house' && b.parent) style = 'apartment';
+    const colour = own.colour ?? whole.colour;
+    // Outlines drawn behind their parts are pulled in a little, or the shared walls would flicker.
+    const outer = b.fill ? inset(b.outer, 0.08) : b.outer;
+    const rings = [outer, ...b.holes];
+    const bottom = base + min;
+    const top = base + h;
 
-      let roof = pick(PALETTES.flatRoof, seed + 3);
-      if (style === 'landmark') {
-        const wall = tagged ?? PALETTES.stone[0];
-        roof = wall.clone().multiplyScalar(0.8);
-        addWalls(walls, rings, bottom, top, wall, { plain: true });
-      } else if (style === 'glass') {
-        addWalls(glassWalls, rings, bottom, top, tagged ?? pick(PALETTES.glass, seed + 1), { uSpacing: 3, floorH: floors(bottom, top, 3.8) });
-      } else if (style === 'industrial') {
-        addWalls(industrialWalls, rings, bottom, top, tagged ?? pick(PALETTES.industrial, seed + 1), { uSpacing: 8, floorH: top - bottom });
-      } else if (style === 'shop') {
-        const wall = tagged ?? pick(PALETTES.plaster, seed + 1);
-        const split = bottom + SHOP_FLOOR_H;
-        addWalls(shopWalls, rings, bottom, split, wall, { uSpacing: 6, floorH: SHOP_FLOOR_H });
-        addWalls(walls, rings, split, top, wall, { floorH: floors(split, top, 3.3), vOrigin: split });
-        addShopSigns(poly.outer, inside, bottom);
-      } else {
-        addWalls(walls, rings, bottom, top, tagged ?? pick(PALETTES.plaster, seed + 1), { floorH: floors(bottom, top, 3.1) });
-      }
+    // Pitched roofs start below the tagged height, which includes the roof.
+    const pitchable = !region.flat && !b.parent && !b.cut && !b.holes.length && min === 0 && area >= 30 && area <= 1500
+      && (style === 'house' || (region.pitched && h <= 24 && (style === 'apartment' || style === 'shop' || style === 'landmark')));
+    const pitched = pitchable ? pitchedRoof(outer) : null;
+    const eave = pitched ? Math.max(bottom + Math.min(h, Math.max(2.5, h * 0.55)), top - pitched.rise) : top;
 
-      if (style === 'house') {
-        addHipRoof(roofs, rect, top, pick(PALETTES.pitchedRoof, seed + 4));
-      } else {
-        fillPolygon(roofs, poly, top, roof);
-      }
-      if (min > 0.5) fillPolygon(roofs, poly, bottom, roof); // underside (roof material is double-sided)
+    const openings = min < PASSAGE_H ? archways : null;
+    const openTop = eave - bottom < PASSAGE_H + 0.8 ? eave : bottom + PASSAGE_H;
+    const wall = (mesh, from, to, color, opts) => addWalls(mesh, rings, from, to, color, { openings, openTop, ...opts });
+    // Whole floors: snap the window grid so the top floor isn't cut in half.
+    const floors = (from, to, target) => (to - from) / Math.max(1, Math.round((to - from) / target));
 
-      map.buildings.push(poly.outer);
-      if (min < 2) {
-        occ.addBuilding(poly.outer);
-        for (const ring of rings) {
-          for (let i = 0; i < ring.length; i++) {
-            const a = ring[i];
-            const b = ring[(i + 1) % ring.length];
-            collision.push(a[0], -a[1], b[0], -b[1]);
+    const plaster = colour ?? pick(PALETTES.plaster, seed + 1);
+const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
+    const tiled = region.pitched && h <= 26 && area < 2500 && (style === 'apartment' || style === 'shop') && hash01(seed + 6) < 0.8;
+    let roof = pick(tiled ? tiles : PALETTES.flatRoof, seed + 3);
+    if (style === 'landmark' || style === 'plain' || style === 'tower') {
+      const c = colour ?? pick(style === 'tower' ? PALETTES.brick : style === 'plain' ? PALETTES.plaster : PALETTES.stone, seed + 1);
+      roof = c.clone().multiplyScalar(0.8);
+      wall(walls, bottom, eave, c, { plain: true });
+    } else if (style === 'civic') {
+      wall(walls, bottom, eave, colour ?? pick(PALETTES.stone, seed + 1), { uSpacing: 5, floorH: floors(bottom, eave, 4.2) });
+    } else if (style === 'glass') {
+      wall(glassWalls, bottom, eave, colour ?? pick(PALETTES.glass, seed + 1), { uSpacing: 3, floorH: floors(bottom, eave, 3.8) });
+    } else if (style === 'industrial') {
+      wall(industrialWalls, bottom, eave, colour ?? pick(PALETTES.industrial, seed + 1), { uSpacing: 8, floorH: eave - bottom });
+    } else if (style === 'shop') {
+      const split = Math.min(eave, bottom + SHOP_FLOOR_H);
+      wall(shopWalls, bottom, split, plaster, { uSpacing: 6, floorH: split - bottom });
+      if (eave - split > 0.3) wall(walls, split, eave, plaster, { floorH: floors(split, eave, 3.3), vOrigin: split });
+      addShopSigns(b.outer, inside, bottom);
+    } else {
+      wall(walls, bottom, eave, plaster, { floorH: floors(bottom, eave, 3.1) });
+    }
+
+    if (pitched) pitched.add(roofs, eave, style === 'landmark' && colour ? roof : pick(tiles, seed + 4));
+    else fillPolygon(roofs, { outer, holes: b.holes }, top, roof);
+    if (min > 0.5) fillPolygon(roofs, b, bottom, roof); // underside (roof material is double-sided)
+
+    map.buildings.push(b.outer);
+    if (min < 2) {
+      occ.addBuilding(b.outer);
+      for (const ring of rings) {
+        for (let i = 0; i < ring.length; i++) {
+          const p = ring[i];
+          const q = ring[(i + 1) % ring.length];
+          for (const [t0, t1] of gaps(archways(p, q))) {
+            collision.push(p[0] + (q[0] - p[0]) * t0, -(p[1] + (q[1] - p[1]) * t0), p[0] + (q[0] - p[0]) * t1, -(p[1] + (q[1] - p[1]) * t1), bottom, top);
           }
         }
       }
-      buildings++;
     }
-  });
+    buildings++;
+  }
+
+  /** Is p within the archway of a street other than `own`? */
+  function inPassage(p, own) {
+    let hit = false;
+    passages.near(p, 6, (s, across, along) => (hit ||= s.data.road !== own && along > -0.5 && along < s.len + 0.5 && across < s.data.half - 0.1));
+    return hit;
+  }
+
+  /** Side walls and ceiling of a passage, where it runs inside a building. */
+  function addPassageLining(r) {
+    const pts = densify(r.pts, 2);
+    const half = r.width / 2 + 0.4;
+    const color = PALETTES.plaster[4];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [a, b] = [pts[i], pts[i + 1]];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (len < 0.05 || !occ.inBuilding([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2])) continue;
+      const n = [(-(b[1] - a[1]) / len) * half, ((b[0] - a[0]) / len) * half];
+      const y0 = Math.min(r.yAt(a[0], a[1]), r.yAt(b[0], b[1]));
+      const top = y0 + PASSAGE_H;
+      const L = [[a[0] + n[0], a[1] + n[1]], [b[0] + n[0], b[1] + n[1]]];
+      const R = [[a[0] - n[0], a[1] - n[1]], [b[0] - n[0], b[1] - n[1]]];
+      const quad = (p, q, u, v) => { // corners in order; the roof material is double-sided
+        for (const [e, y, m] of [p, q, u, p, u, v]) roofs.vert(e, y, m, 0, 0, color);
+      };
+      // A street that ends inside gets a back wall.
+      const back = [];
+      if (i === 0 && !r.passage && r.caps[0]) back.push([L[0], R[0]]);
+      if (i === pts.length - 2 && !r.passage && r.caps[1]) back.push([L[1], R[1]]);
+      for (const [p, q] of [L, R, ...back]) {
+        if (inPassage([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], r)) continue; // another street joins here
+        quad([p[0], y0 - 0.5, p[1]], [q[0], y0 - 0.5, q[1]], [q[0], top, q[1]], [p[0], top, p[1]]);
+        collision.push(p[0], -p[1], q[0], -q[1], y0 - 1, top);
+      }
+      quad([L[0][0], top, L[0][1]], [L[1][0], top, L[1][1]], [R[1][0], top, R[1][1]], [R[0][0], top, R[0][1]]);
+    }
+  }
 
   /** Name boards on the façade nearest to each named shop inside the building. */
   function addShopSigns(outer, inside, bottom) {
@@ -392,7 +684,13 @@ async function buildTile({ z, x, y, buffer, origin }) {
       if (!foot || subclass === 'pedestrian') named.push({ name, width, pts });
     }
   });
-  const signs = placeSigns(named);
+  // A pole inside a building moves to another corner of the junction, or the sign is dropped.
+  const signs = placeSigns(named).filter((s) => {
+    const [u, v] = [s.pe - s.e, s.pn - s.n];
+    const spot = [[u, v], [-u, -v], [-v, u], [v, -u]].find(([du, dv]) => !occ.inBuilding([s.e + du, s.n + dv]));
+    if (spot) [s.pe, s.pn] = [s.e + spot[0], s.n + spot[1]];
+    return spot;
+  });
   for (const s of signs) occ.addPoint([s.pe, s.pn], 0.5);
 
   // --- Street detail ---------------------------------------------------------------------------
@@ -454,7 +752,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
   for (const { poly, kind } of treeAreas) trees += placeAreaTrees(poly, kind, occ, addProp, Math.max(0, MAX_TREES - trees));
   for (const type of ['tree', 'conifer']) {
     const arr = props[type] ?? [];
-    for (let o = 0; o < arr.length; o += PROP_STRIDE) addBox([arr[o], -arr[o + 2]], 0, 0.3, 0.3);
+    for (let o = 0; o < arr.length; o += PROP_STRIDE) addBox([arr[o], -arr[o + 2]], 0, 0.3, 0.3, 5);
   }
 
   return finish();
@@ -533,6 +831,116 @@ function polygons(f, E, toLocal) {
   return out;
 }
 
+/**
+ * Building footprints of a feature in tile units. Buildings on a tile edge aren't cut in half: the
+ * tile holding the larger share draws the whole building and the other skips it. Both work that out
+ * from the shared buffer; only buildings reaching past the buffer on both sides are split.
+ * Returns [{ outer, holes, mine, seed, cut }].
+ */
+function buildingRings(f, E, tx, ty) {
+  const out = [];
+  let current = null;
+  for (const raw of f.loadGeometry()) {
+    let area = 0;
+    for (let i = 0, j = raw.length - 1; i < raw.length; j = i++) area += (raw[j].x - raw[i].x) * (raw[j].y + raw[i].y);
+    if (area > 0) {
+      let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
+      for (const p of raw) [x0, x1, y0, y1] = [Math.min(x0, p.x), Math.max(x1, p.x), Math.min(y0, p.y), Math.max(y1, p.y)];
+      const own = [edgeShare(x0, x1, E), edgeShare(y0, y1, E)];
+      const mine = own[0] !== 'skip' && own[1] !== 'skip';
+      const clip = [own[0] === 'cut', own[1] === 'cut'];
+      const ring = cleanRing(clipRing(raw, E, clip));
+      const cut = clip[0] || clip[1];
+      // Both halves of a split building must look alike: seed them from where they meet the edge.
+      const edge = !cut ? raw[0] : raw.reduce((best, p) => {
+        const d = (q) => Math.min(clip[0] ? Math.min(Math.abs(q.x), Math.abs(q.x - E)) : Infinity, clip[1] ? Math.min(Math.abs(q.y), Math.abs(q.y - E)) : Infinity);
+        return d(p) < d(best) ? p : best;
+      });
+      current = ring ? { outer: ring, holes: [], mine, cut, clip, seed: ((tx * E + edge.x) * 7 + (ty * E + edge.y) * 13) % 1e6 } : null;
+      if (current) out.push(current);
+    } else if (current) {
+      const hole = cleanRing(clipRing(raw, E, current.clip));
+      if (hole) current.holes.push(hole);
+    }
+  }
+  return out;
+}
+
+/** How a tile handles a footprint spanning lo..hi on one axis: 'own' (whole), 'skip' or 'cut'. */
+function edgeShare(lo, hi, E) {
+  if (hi <= 0 || lo >= E) return 'skip';
+  if (lo >= 0 && hi <= E) return 'own';
+  if (lo < 0 && hi > E) return 'cut';
+  const inside = Math.min(TILE_BUFFER, lo < 0 ? hi : E - lo);
+  const beyond = Math.min(TILE_BUFFER, lo < 0 ? -lo : hi - E);
+  if (inside === beyond) return inside >= TILE_BUFFER ? 'cut' : lo < 0 ? 'skip' : 'own';
+  return inside > beyond ? 'own' : 'skip';
+}
+
+function ringBox(ring) {
+  const b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+  for (const [e, n] of ring) {
+    b.x0 = Math.min(b.x0, e); b.x1 = Math.max(b.x1, e); b.y0 = Math.min(b.y0, n); b.y1 = Math.max(b.y1, n);
+  }
+  return b;
+}
+
+const footprintArea = (b) => Math.abs(signedArea(b.outer)) - b.holes.reduce((sum, r) => sum + Math.abs(signedArea(r)), 0);
+
+const tagColour = (c) => (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(c ?? '') ? new Color(c) : null);
+
+/** CCW ring pulled in by d meters. */
+function inset(ring, d) {
+  const closed = offsetLine([ring[ring.length - 1], ...ring, ring[0]], d);
+  return closed.slice(1, -1);
+}
+
+const inFootprint = (p, b) =>
+  p[0] >= b.x0 && p[0] <= b.x1 && p[1] >= b.y0 && p[1] <= b.y1 && pointInRing(p, b.outer) && !b.holes.some((h) => pointInRing(p, h));
+
+/** A point inside the footprint (the vertex average can fall outside L and U shapes). */
+function innerPoint(b) {
+  let [e, n] = [0, 0];
+  for (const p of b.outer) [e, n] = [e + p[0] / b.outer.length, n + p[1] / b.outer.length];
+  if (inFootprint([e, n], b)) return [e, n];
+  for (let i = 1; i < 12; i++) {
+    for (let j = 1; j < 12; j++) {
+      const p = [b.x0 + ((b.x1 - b.x0) * i) / 12, b.y0 + ((b.y1 - b.y0) * j) / 12];
+      if (inFootprint(p, b)) return p;
+    }
+  }
+  return [e, n];
+}
+
+/** Line with a vertex added wherever it crosses the tile's edge: { line, crossings: indices }. */
+function splitAtEdges(raw, E) {
+  const line = [raw[0]];
+  const crossings = [];
+  for (let i = 1; i < raw.length; i++) {
+    const [a, b] = [raw[i - 1], raw[i]];
+    const cuts = [];
+    for (const [k, v] of [['x', 0], ['x', E], ['y', 0], ['y', E]]) {
+      if ((a[k] - v) * (b[k] - v) >= 0) continue;
+      const q = lerp(a, b, (v - a[k]) / (b[k] - a[k]));
+      const other = k === 'x' ? q.y : q.x;
+      if (other >= 0 && other <= E) cuts.push([(v - a[k]) / (b[k] - a[k]), q]);
+    }
+    for (const [, q] of cuts.sort((p, r) => p[0] - r[0])) crossings.push(line.push(q) - 1);
+    line.push(b);
+  }
+  return { line, crossings };
+}
+
+/** Polyline lengthened by d meters at both ends. */
+function extend(pts, d) {
+  const out = pts.map((p) => [...p]);
+  for (const [i, j] of [[0, 1], [pts.length - 1, pts.length - 2]]) {
+    const len = Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) || 1;
+    out[i] = [pts[i][0] + ((pts[i][0] - pts[j][0]) / len) * d, pts[i][1] + ((pts[i][1] - pts[j][1]) / len) * d];
+  }
+  return out;
+}
+
 /** MVT line feature -> polylines (local coords) clipped to the tile. */
 function lines(f, E, toLocal) {
   const out = [];
@@ -544,7 +952,7 @@ function lines(f, E, toLocal) {
 
 /** Height for buildings without height data: small footprints are houses, big ones are blocks. */
 function guessHeight(area, seed) {
-  const [lo, hi] = area < 150 ? [3.5, 7] : area < 400 ? [6, 10] : area < 1500 ? [9, 16] : [10, 20];
+  const [lo, hi] = area < 45 ? [2.6, 3.2] : area < 150 ? [3.5, 7] : area < 400 ? [6, 10] : area < 1500 ? [9, 16] : [10, 20];
   return lo + hash01(seed) * (hi - lo);
 }
 
@@ -559,7 +967,7 @@ function cleanRing(ring) {
 }
 
 /** Sutherland–Hodgman clip of a ring to the square [0, E]. Keeps neighbouring tiles from overlapping. */
-function clipRing(ring, E) {
+function clipRing(ring, E, axes = [true, true]) {
   let pts = ring;
   const edges = [
     [(p) => p.x >= 0, (a, b) => lerp(a, b, (0 - a.x) / (b.x - a.x))],
@@ -567,7 +975,8 @@ function clipRing(ring, E) {
     [(p) => p.y >= 0, (a, b) => lerp(a, b, (0 - a.y) / (b.y - a.y))],
     [(p) => p.y <= E, (a, b) => lerp(a, b, (E - a.y) / (b.y - a.y))],
   ];
-  for (const [inside, cut] of edges) {
+  for (const [i, [inside, cut]] of edges.entries()) {
+    if (!axes[i >> 1]) continue;
     if (!pts.length) break;
     const next = [];
     for (let i = 0; i < pts.length; i++) {
@@ -662,6 +1071,15 @@ const MAP_STYLE = {
   park: '#b9d49c',
   wood: '#9fc283',
   water: '#9cc3e6',
+  sand: '#e8ddb5',
+  rock: '#cfcac0',
+  ice: '#f0f5f8',
+  farmland: '#dcdcb0',
+  wetland: '#bcd0b4',
+  pitch: '#a5cf95',
+  apron: '#d6d6d6',
+  taxiway: '#bdbdbd',
+  runway: '#9a9a9a',
   roadEdge: '#a9a192',
   road: '#ffffff',
   foot: '#f6f1e6',
@@ -684,7 +1102,7 @@ function drawMinimap(map, { minE, maxE, minN, maxN }) {
 
   g.fillStyle = MAP_STYLE.ground;
   g.fillRect(0, 0, cv.width, cv.height);
-  for (const kind of ['park', 'wood', 'water', 'plaza']) {
+  for (const kind of ['farmland', 'wetland', 'sand', 'rock', 'ice', 'park', 'wood', 'pitch', 'water', 'apron', 'taxiway', 'runway', 'plaza']) {
     g.beginPath();
     for (const a of map.areas) {
       if (a.kind !== kind) continue;
@@ -695,9 +1113,8 @@ function drawMinimap(map, { minE, maxE, minN, maxN }) {
     g.fill('evenodd');
   }
   g.lineCap = g.lineJoin = 'round';
-  const strokeRoads = (foot, color, extra) => {
-    for (const r of map.roads) {
-      if (r.foot !== foot) continue;
+  const strokeLines = (list, color, extra) => {
+    for (const r of list) {
       g.beginPath();
       g.moveTo(X(r.pts[0]), Y(r.pts[0]));
       for (let i = 1; i < r.pts.length; i++) g.lineTo(X(r.pts[i]), Y(r.pts[i]));
@@ -706,13 +1123,16 @@ function drawMinimap(map, { minE, maxE, minN, maxN }) {
       g.stroke();
     }
   };
-  strokeRoads(true, MAP_STYLE.foot, 0);
-  strokeRoads(false, MAP_STYLE.roadEdge, 3);
-  strokeRoads(false, MAP_STYLE.road, 0);
+  strokeLines(map.water, MAP_STYLE.water, 0);
   g.beginPath();
   map.buildings.forEach(ring);
   g.fillStyle = MAP_STYLE.building;
   g.fill();
+  // Roads on top: buildings overhang passages and the edges of narrow streets.
+  strokeLines(map.roads.filter((r) => r.foot), MAP_STYLE.foot, 0);
+  const streets = map.roads.filter((r) => !r.foot);
+  strokeLines(streets, MAP_STYLE.roadEdge, 3);
+  strokeLines(streets, MAP_STYLE.road, 0);
 
   return { bitmap: cv.transferToImageBitmap() };
 }

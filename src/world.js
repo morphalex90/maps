@@ -194,7 +194,7 @@ export class World {
 
     const buildingGrid = new SegmentGrid(16);
     const c = r.collision;
-    for (let i = 0; i < c.length; i += 4) buildingGrid.add(c[i], c[i + 1], c[i + 2], c[i + 3]);
+    for (let i = 0; i < c.length; i += 6) buildingGrid.add(c[i], c[i + 1], c[i + 2], c[i + 3], { bottom: c[i + 4], top: c[i + 5] });
     const roadGrid = new SegmentGrid(16);
     const { segs, idx, list } = r.names;
     for (let i = 0, j = 0; i < segs.length; i += 4, j++) {
@@ -294,6 +294,11 @@ export class World {
       });
       for (const [d, y, halfW] of near.values()) fn(y, d, halfW);
     }
+  }
+
+  /** Is something at height y on a high bridge, clear of whatever stands on the ground there? */
+  onHighDeck(x, z, y) {
+    return y > this.heightAt(x, z) + 4;
   }
 
   /** Collision query across loaded tiles (same interface as SegmentGrid). */

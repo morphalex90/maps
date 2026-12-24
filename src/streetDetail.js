@@ -1,11 +1,12 @@
 // Street detail generation (pure, runs in the tile worker): road markings, bridges, rail tracks,
 // street lamps, trees and street furniture. Coordinates are local [east, north] meters.
 import { Color } from 'three';
-import { densify, offsetLine, addRibbon, hash01 } from './meshing.js';
+import { densify, offsetLine, addRibbon, hash01, polylineLengths } from './meshing.js';
 import { pointInRing } from './geo.js';
 
 export const MARK = {
   white: new Color('#eeeeea'),
+  yellow: new Color('#d9b13b'),
   rail: new Color('#6d6f73'),
   ballast: new Color('#857b6e'),
   sleeper: new Color('#5b4e42'),
@@ -68,11 +69,36 @@ export function walkAlong(pts, spacing, start, fn) {
   }
 }
 
-function strokeLine(m, pts, offset, width, yAt, color, dash = null) {
+/** Stretches of a polyline whose points pass keep(p), cut to within half a meter or so. */
+function keepWhere(pts, keep) {
+  const out = [];
+  let cur = null;
+  for (const p of densify(pts, 1.5)) {
+    if (!keep(p)) cur = null;
+    else if (cur) cur.push(p);
+    else out.push((cur = [p]));
+  }
+  return out;
+}
+
+function strokeLine(m, pts, offset, width, yAt, color, dash = null, keep = null) {
   const center = offset ? offsetLine(pts, offset) : pts;
+  if (keep) {
+    for (const piece of keepWhere(center, keep)) if (piece.length >= 2) strokeLine(m, simplify(piece), 0, width, yAt, color, dash);
+    return;
+  }
   for (const piece of dash ? cutDashes(center, dash[0], dash[1]) : [center]) {
     if (piece.length >= 2) addRibbon(m, piece, width, yAt, color);
   }
+}
+
+/** Drops the points densifying added on straight stretches. */
+function simplify(pts) {
+  return pts.filter((p, i) => {
+    if (i === 0 || i === pts.length - 1) return true;
+    const [a, b] = [pts[i - 1], pts[i + 1]];
+    return Math.abs((p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])) > 1e-3;
+  });
 }
 
 const SKIRT_MIN = 0.12; // meters of gap above the terrain before a retaining wall is drawn
@@ -143,40 +169,52 @@ function shape(m, p, d, uv, yAt, color) {
 
 /**
  * Lane lines, edge lines and oneway arrows. The lane count isn't in the tiles, so it's estimated
- * from the drawn road width (≈3.3 m per lane).
+ * from the drawn road width (≈3 m per lane). clear(p) = false where another road's surface is
+ * (junctions, merging carriageways): nothing is painted there.
  */
-export function addRoadMarkings(m, pts, { cls, width, oneway }, yAt) {
+export function addRoadMarkings(m, pts, { cls, width, oneway }, yAt, clear) {
   if (width < 5 || NO_MARKINGS.has(cls)) return;
-  const lanes = Math.max(1, Math.round(width / 3.3));
+  const lanes = Math.max(1, Math.floor(width / 2.9));
   const white = MARK.white;
   if (oneway) {
-    for (let k = 1; k < lanes; k++) strokeLine(m, pts, -width / 2 + (k * width) / lanes, LINE_W, yAt, white, [3, 6]);
+    for (let k = 1; k < lanes; k++) strokeLine(m, pts, -width / 2 + (k * width) / lanes, LINE_W, yAt, white, [3, 6], clear);
     // Arrows in every lane, every 45 m.
     walkAlong(pts, 45, 12, (p, d) => {
       const dir = oneway < 0 ? [-d[0], -d[1]] : d;
       for (let k = 0; k < lanes; k++) {
         const off = -width / 2 + ((k + 0.5) * width) / lanes;
         const c = [p[0] - d[1] * off, p[1] + d[0] * off];
+        if (![-3, 0, 3].every((u) => clear([c[0] + d[0] * u, c[1] + d[1] * u]))) continue;
         shape(m, c, dir, [[-1.6, -0.12], [0.4, -0.12], [0.4, 0.12], [-1.6, 0.12]], yAt, white);
         shape(m, c, dir, [[0.4, -0.5], [1.6, 0], [0.4, 0.5]], yAt, white);
       }
     });
   } else {
     if (MAJOR.has(cls)) {
-      strokeLine(m, pts, 0.12, LINE_W, yAt, white); // double solid centre line
-      strokeLine(m, pts, -0.12, LINE_W, yAt, white);
+      strokeLine(m, pts, 0.12, LINE_W, yAt, white, null, clear); // double solid centre line
+      strokeLine(m, pts, -0.12, LINE_W, yAt, white, null, clear);
     } else {
-      strokeLine(m, pts, 0, LINE_W, yAt, white, [3, 5]);
+      strokeLine(m, pts, 0, LINE_W, yAt, white, [3, 5], clear);
     }
     if (lanes >= 4) {
-      strokeLine(m, pts, width / 4, LINE_W, yAt, white, [3, 6]);
-      strokeLine(m, pts, -width / 4, LINE_W, yAt, white, [3, 6]);
+      strokeLine(m, pts, width / 4, LINE_W, yAt, white, [3, 6], clear);
+      strokeLine(m, pts, -width / 4, LINE_W, yAt, white, [3, 6], clear);
     }
   }
   if (width >= 8) {
-    strokeLine(m, pts, width / 2 - 0.35, LINE_W, yAt, white);
-    strokeLine(m, pts, -(width / 2 - 0.35), LINE_W, yAt, white);
+    strokeLine(m, pts, width / 2 - 0.35, LINE_W, yAt, white, null, clear);
+    strokeLine(m, pts, -(width / 2 - 0.35), LINE_W, yAt, white, null, clear);
   }
+}
+
+/** Runway: dashed centre line and solid edges; taxiway: yellow centre line. */
+export function addRunwayMarkings(m, pts, cls, width, yAt) {
+  if (cls === 'taxiway') {
+    strokeLine(m, pts, 0, 0.3, yAt, MARK.yellow);
+    return;
+  }
+  strokeLine(m, pts, 0, 0.9, yAt, MARK.white, [30, 20]);
+  for (const side of [1, -1]) strokeLine(m, pts, side * (width / 2 - 1.5), 0.9, yAt, MARK.white);
 }
 
 /** Zebra crossing across a road of `width` at p, d = road direction. */
@@ -200,34 +238,10 @@ export function addTrack(m, pts, yAt, ballast) {
   strokeLine(m, pts, -0.72, 0.09, railY, MARK.rail);
 }
 
-// --- Bridges ---------------------------------------------------------------------------------
-
-/**
- * Deck heights along a bridge. Ends sit on the terrain. Over a valley/river the deck runs straight
- * between the banks; over flat ground (overpass) it arches up to clear the road below.
- * Returns { pts, deck, deckAt(e, n) } with pts densified.
- */
-export function bridgeProfile(line, heightAt, layer, lift) {
-  const pts = densify(line, 6);
-  const s = [0];
-  for (let i = 1; i < pts.length; i++) s.push(s[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
-  const L = s[s.length - 1] || 1;
-  const ground = pts.map(([e, n]) => heightAt(e, n));
-  const hA = ground[0];
-  const hB = ground[ground.length - 1];
-  const straight = (i) => hA + ((hB - hA) * s[i]) / L;
-  let dip = 0;
-  for (let i = 0; i < pts.length; i++) dip = Math.max(dip, straight(i) - ground[i]);
-  const clearance = dip > 3 ? 0.6 : Math.min(5.5 * Math.max(1, layer || 1), L * 0.12);
-  const deck = pts.map((_, i) => Math.max(ground[i] + 0.5, straight(i) + clearance * Math.sin((Math.PI * s[i]) / L)) + lift);
-
-  const deckAt = profileSampler(pts, deck, 0); // always the true nearest segment
-  return { pts, deck, ground, deckAt };
-}
-
 // --- Road profiles ---------------------------------------------------------------------------
 
 const SMOOTH_R = 15; // meters: half-window of the along-road height smoothing
+const PIN_EASE = 25; // meters over which a road eases from a junction's height to its own
 const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten by the draw lift)
 
 /**
@@ -235,12 +249,12 @@ const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten b
  * gradually, so the profile is sampled on the centreline and both edges, smoothed along the road,
  * and shared by the whole cross-section. Never more than DIP below the terrain under the road
  * (no ground poking through). Ends are not smoothed, so roads meeting at a junction match there.
- * Returns { pts, y, at(e, n) } with pts densified and lift included.
+ * pinAt(p) = height of a road already there (or null): this one meets it and eases off over PIN_EASE.
+ * Returns { pts, y, at(e, n), exact(e, n) } with pts densified and lift included.
  */
-export function roadProfile(line, heightAt, halfW, lift) {
+export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null) {
   const pts = densify(line, 6);
-  const s = [0];
-  for (let i = 1; i < pts.length; i++) s.push(s[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const s = polylineLengths(pts);
   const L = s[s.length - 1];
   const left = offsetLine(pts, halfW);
   const right = offsetLine(pts, -halfW);
@@ -262,7 +276,28 @@ export function roadProfile(line, heightAt, halfW, lift) {
     }
     return Math.max(sum / wsum, h - DIP) + lift;
   });
-  return { pts, y, at: profileSampler(pts, y, halfW + 6) };
+  const pins = [];
+  pts.forEach((p, i) => {
+    const h = pinAt(p);
+    if (h !== null) pins.push({ i, s: s[i], delta: h + lift - y[i] });
+  });
+  if (pins.length) {
+    let k = 0; // pins[k - 1] is the last pin at or before vertex i
+    for (let i = 0; i < pts.length; i++) {
+      while (k < pins.length && pins[k].i <= i) k++;
+      const [p, q] = [pins[k - 1], pins[k]];
+      if (p?.i === i) {
+        y[i] += p.delta;
+        continue;
+      }
+      const wp = p ? Math.max(0, 1 - (s[i] - p.s) / PIN_EASE) : 0;
+      const wq = q ? Math.max(0, 1 - (q.s - s[i]) / PIN_EASE) : 0;
+      const shift = (wp * (p?.delta ?? 0) + wq * (q?.delta ?? 0)) / Math.max(1, wp + wq);
+      y[i] = Math.max(y[i] + shift, need[i] - DIP + lift);
+    }
+  }
+  // `at` is quick for walking along the line; `exact` finds the true nearest stretch from anywhere.
+  return { pts, y, at: profileSampler(pts, y, halfW + 6), exact: profileSampler(pts, y, 0) };
 }
 
 /**
@@ -270,7 +305,7 @@ export function roadProfile(line, heightAt, halfW, lift) {
  * Callers mostly walk the line in order, so segments near the last hit are tried first; a full
  * scan runs only when nothing within `near` meters is found there.
  */
-function profileSampler(pts, ys, near) {
+export function profileSampler(pts, ys, near) {
   const n1 = pts.length - 1;
   if (n1 < 1) return () => ys[0];
   const near2 = near * near;
@@ -300,6 +335,8 @@ function profileSampler(pts, ys, near) {
     return ys[bi] + (ys[bi + 1] - ys[bi]) * bt;
   };
 }
+
+// --- Bridges ---------------------------------------------------------------------------------
 
 /** Deck underside + parapets (both sides, double-faced). */
 export function addBridgeStructure(m, profile, width) {
@@ -603,8 +640,8 @@ const STALL_D = 5;
 const BAY_L = 5.8; // kerbside (parallel) bay length
 const BAY_W = 2.1;
 const KERB_ROADS = new Set(['minor', 'tertiary']);
-const OCCUPIED = 0.6;
-const KERB_BUILT_UP = 25; // a building this close to the bay // share of spaces with a parked car
+const OCCUPIED = 0.6; // share of spaces with a parked car
+const KERB_BUILT_UP = 25; // a building this close to the bay
 
 /**
  * Car parks: painted stalls on both sides of every parking aisle (the tiles have no stall data,

@@ -1,14 +1,30 @@
 // Terrain elevation from the public AWS Terrain Tiles (Terrarium PNG encoding, Mapzen/Tilezen).
-// One 256×256 heightmap per map tile (z14 ≈ 7 m per sample). Worker-safe (no DOM).
+// One 256×256 heightmap per map tile (z14 ≈ 7 m per sample), stitched to its neighbours. Worker-safe (no DOM).
 
 import { cachedFetch } from './cache.js';
 
 const DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const SKIRT = 15; // meters: vertical strip on tile edges hides cracks between neighbouring heightmaps
 
-/** Returns Float32Array(N*N) of meters (row 0 = north edge), or null when unavailable. */
-export async function fetchHeightmap(z, x, y) {
+const MARGIN = 8; // extra samples around the tile (≈ 50 m): bridges and buildings crossing its edge
+const KEEP = 24; // decoded heightmaps kept per worker (each tile also needs its eight neighbours)
+const decoded = new Map(); // "z/x/y" -> Promise<Float32Array(N*N) of meters (row 0 = north edge) | null>
+
+function fetchPixels(z, x, y) {
+  const n = 2 ** z;
+  if (y < 0 || y >= n) return Promise.resolve(null);
+  const key = `${z}/${((x % n) + n) % n}/${y}`;
+  let p = decoded.get(key);
+  if (!p) p = decodePixels(key).then((hm) => (hm || decoded.delete(key), hm)); // retry failures next time
+  decoded.delete(key);
+  decoded.set(key, p); // most recently used last
+  if (decoded.size > KEEP) decoded.delete(decoded.keys().next().value);
+  return p;
+}
+
+async function decodePixels(key) {
   try {
+    const [z, x, y] = key.split('/');
     const res = await cachedFetch(DEM_URL.replace('{z}', z).replace('{x}', x).replace('{y}', y));
     if (!res.ok) return null;
     const bmp = await createImageBitmap(await res.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
@@ -29,7 +45,45 @@ export async function fetchHeightmap(z, x, y) {
   }
 }
 
-/** Bilinear height lookup in local east/north meters. Samples span the tile corner to corner. */
+/**
+ * Heights of a tile, or null when unavailable: { grid, wide }. `grid` has (N+1)² samples spanning the
+ * tile corner to corner; `wide` has MARGIN more on every side. Pixels are areas, so a corner is the
+ * mean of the four pixels around it, across tile borders too: neighbouring tiles agree on their edge.
+ */
+export async function fetchHeightmap(z, x, y) {
+  const around = await Promise.all([-1, 0, 1].flatMap((dy) => [-1, 0, 1].map((dx) => fetchPixels(z, x + dx, y + dy))));
+  const own = around[4];
+  if (!own) return null;
+  const N = Math.round(Math.sqrt(own.length));
+  const pixel = (i, j) => {
+    const tx = i < 0 ? 0 : i >= N ? 2 : 1;
+    const ty = j < 0 ? 0 : j >= N ? 2 : 1;
+    const hm = around[ty * 3 + tx];
+    if (hm?.length === own.length) return hm[(j - (ty - 1) * N) * N + i - (tx - 1) * N];
+    return own[Math.min(N - 1, Math.max(0, j)) * N + Math.min(N - 1, Math.max(0, i))];
+  };
+  const W = N + 1 + 2 * MARGIN;
+  const wide = new Float32Array(W * W);
+  for (let j = 0; j < W; j++) {
+    for (let i = 0; i < W; i++) {
+      const [a, b] = [i - MARGIN, j - MARGIN];
+      wide[j * W + i] = (pixel(a - 1, b - 1) + pixel(a, b - 1) + pixel(a - 1, b) + pixel(a, b)) / 4;
+    }
+  }
+  const grid = new Float32Array((N + 1) ** 2);
+  for (let j = 0; j <= N; j++) grid.set(wide.subarray((j + MARGIN) * W + MARGIN, (j + MARGIN) * W + MARGIN + N + 1), j * (N + 1));
+  return { grid, wide };
+}
+
+/** Bounds covered by the `wide` samples of a tile. */
+export function wideBounds({ minE, maxE, minN, maxN }, { grid }) {
+  const cells = Math.round(Math.sqrt(grid.length)) - 1;
+  const de = ((maxE - minE) / cells) * MARGIN;
+  const dn = ((maxN - minN) / cells) * MARGIN;
+  return { minE: minE - de, maxE: maxE + de, minN: minN - dn, maxN: maxN + dn };
+}
+
+/** Height lookup in local east/north meters, on the same triangles the terrain mesh is drawn with. */
 export function makeHeightSampler(hm, { minE, maxE, minN, maxN }) {
   if (!hm) return () => 0;
   const N = Math.round(Math.sqrt(hm.length));
@@ -46,7 +100,7 @@ export function makeHeightSampler(hm, { minE, maxE, minN, maxN }) {
     const b = hm[j * N + i + 1];
     const c = hm[(j + 1) * N + i];
     const d = hm[(j + 1) * N + i + 1];
-    return (a * (1 - fu) + b * fu) * (1 - fv) + (c * (1 - fu) + d * fu) * fv;
+    return fu + fv <= 1 ? a + (b - a) * fu + (c - a) * fv : d + (c - d) * (1 - fu) + (b - d) * (1 - fv);
   };
 }
 

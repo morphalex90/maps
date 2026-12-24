@@ -617,6 +617,7 @@ export class Car {
     const S = this.spec;
     const sh = Math.sin(this.heading);
     const ch = Math.cos(this.heading);
+    if (world.onHighDeck?.(this.position.x, this.position.z, this.position.y)) return;
     for (const off of S.HIT_OFFSETS) {
       const p = this.position;
       const cx = p.x + sh * off;
@@ -625,6 +626,7 @@ export class Car {
       let nz = 0;
       let depth = 0;
       world.query(cx, cz, S.HIT_RADIUS, (seg) => {
+        if (seg.data && (p.y > seg.data.top - 0.2 || p.y + 1.2 < seg.data.bottom)) return; // passing above or below it
         const [qx, qz] = closestOnSegment(cx, cz, seg.ax, seg.az, seg.bx, seg.bz);
         const dx = cx - qx;
         const dz = cz - qz;
