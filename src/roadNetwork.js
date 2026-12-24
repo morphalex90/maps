@@ -124,9 +124,11 @@ export function surfaceUnder(p, profiled) {
 // --- Bridges ---------------------------------------------------------------------------------
 
 const LEVEL_H = 5.5; // clearance per OSM layer
-const RAMP = 8.4; // meters of ramp per meter of clearance
-const ARCH = { road: 0.24, foot: 0.14 }; // clearance of short bridges per meter from their ends
-const EDGE_EASE = 60;
+const HEADROOM = 5.3; // deck surface above a road or railway it crosses
+const GRADE = { road: 0.07, rail: 0.04, foot: 0.2 }; // steepest climb of a deck above the line between its banks
+const MAX_RAISE = 3; // meters a landing may be built up so a short overpass clears what it crosses
+const APPROACH = 0.07; // grade of the embankments leading up to raised landings
+const EDGE_EASE = 150;
 const LAYER_BLEND = 40;
 
 const JOIN = 0.8; // meters
@@ -158,22 +160,48 @@ function joinLooseEnds(lines, groundKeys) {
   }
 }
 
-/** Share of the full clearance reached d meters from the ground (0..1). */
-const climb = (d, ramp) => Math.sin((Math.PI / 2) * Math.min(1, d / Math.max(1, ramp)));
+/**
+ * Decks span the dips in the ground below: raises the low stretches until none is steeper than its
+ * grade, as far as the climb from the landings allows. Works across the nodes bridges share.
+ */
+function fillSags(edges) {
+  for (let pass = 0; pass < 12; pass++) {
+    let moved = 0;
+    for (const e of edges) {
+      const { deck, s, a, b, L, lift } = e;
+      const last = deck.length - 1;
+      const raise = (i, y) => {
+        const cap = Math.min(a.cap + s[i] * e.grade, b.cap + (L - s[i]) * e.grade) + lift;
+        const to = Math.min(y, cap);
+        if (to <= deck[i] + 0.01) return;
+        moved = Math.max(moved, to - deck[i]);
+        deck[i] = to;
+      };
+      for (const [i, v] of [[0, a], [last, b]]) if (v.top !== undefined && v.dist !== 0) raise(i, v.top + lift);
+      for (let i = 1; i <= last; i++) raise(i, deck[i - 1] - (s[i] - s[i - 1]) * e.grade);
+      for (let i = last - 1; i >= 0; i--) raise(i, deck[i + 1] - (s[i + 1] - s[i]) * e.grade);
+      for (const [i, v] of [[0, a], [last, b]]) v.top = Math.max(v.top ?? -Infinity, deck[i] - lift);
+    }
+    if (pass && moved < 0.02) break;
+  }
+}
 
 /**
  * Deck heights for all bridges of a tile. OSM splits viaducts into many ways, so heights are solved
  * on the graph of connected bridge ways: only ends that meet a ground road (or lead nowhere) come
  * down to the terrain; shared nodes and ends beyond the tile stay up.
  *
- * lines: [{ pts, keys, width, layer, foot, lift, open: [start, end], edges }], unclipped; keys = one id per vertex.
+ * lines: [{ pts, keys, width, layer, kind ('road' | 'rail' | 'foot'), lift, open: [start, end], edges }], unclipped; keys = one id per vertex.
  * groundKeys: Set of vertex ids used by lines on the ground.
  * edges = vertices on the tile's edge: [{ i, near }], near = meters along the line to a ground end
  * within the buffer both tiles share (Infinity if none). Heights there only depend on what both
  * tiles know, so the two halves of a bridge meet.
- * Sets line.deckAt(e, n). Returns a Map from landing points ("e,n") to the ground height decks meet there.
+ * crossed(p, dir, layer) = level (0 = ground) of the highest road or railway passing under a deck at p, or null.
+ * mayRaise(p) = false where a neighbouring tile couldn't know about a raised landing.
+ * Sets line.deckAt(e, n). Returns a Map from vertex id to { at: "e,n", y, raise } for every landing:
+ * the ground height decks meet there and how far that is above the terrain.
  */
-export function solveBridges(lines, groundKeys, heightAt) {
+export function solveBridges(lines, groundKeys, heightAt, crossed, mayRaise) {
   joinLooseEnds(lines, groundKeys);
   const uses = new Map();
   for (const l of lines) for (const k of new Set(l.keys)) uses.set(k, (uses.get(k) ?? 0) + 1);
@@ -182,7 +210,7 @@ export function solveBridges(lines, groundKeys, heightAt) {
   const nodes = new Map();
   const node = (k, p) => {
     let v = nodes.get(k);
-    if (!v) nodes.set(k, (v = { ground: heightAt(p[0], p[1]), edges: [], dist: Infinity, fixed: false }));
+    if (!v) nodes.set(k, (v = { p, raise: 0, ground: heightAt(p[0], p[1]), edges: [], dist: Infinity, fixed: false }));
     return v;
   };
   const edges = [];
@@ -198,7 +226,7 @@ export function solveBridges(lines, groundKeys, heightAt) {
       // Highest ground across the deck's width, like the roads it joins (see roadProfile).
       const sides = [pts, offsetLine(pts, l.width / 2), offsetLine(pts, -l.width / 2)];
       const ground = pts.map((_, k) => Math.max(...sides.map((q) => heightAt(q[k][0], q[k][1]))));
-      const e = { raw: ground, a: node(l.keys[from], raw[0]), b: node(l.keys[i], raw[raw.length - 1]), pts, s, L: s[s.length - 1] || 0.01, c: LEVEL_H * Math.max(1, l.layer || 1), lift: l.lift, arch: l.foot ? ARCH.foot : ARCH.road };
+      const e = { raw: ground, a: node(l.keys[from], raw[0]), b: node(l.keys[i], raw[raw.length - 1]), pts, s, L: s[s.length - 1] || 0.01, c: LEVEL_H * Math.max(1, l.layer || 1), lift: l.lift, kind: l.kind, grade: GRADE[l.kind], layer: Math.max(1, l.layer || 1) };
       for (const q of l.edges) if (q.i === i || q.i === from) (e.border ??= [])[q.i === i ? 1 : 0] = q.near;
       e.a.ground = Math.max(e.a.ground, ground[0]);
       e.b.ground = Math.max(e.b.ground, ground[ground.length - 1]);
@@ -215,35 +243,45 @@ export function solveBridges(lines, groundKeys, heightAt) {
     }
   }
 
-  // Distance along the decks to the nearest point on the ground.
-  const queue = [...nodes.values()].filter((v) => v.dist === 0);
-  while (queue.length) {
-    const v = queue.shift();
-    for (const e of v.edges) {
-      const o = e.a === v ? e.b : e.a;
-      if (v.dist + e.L < o.dist - 1e-6) {
-        o.dist = v.dist + e.L;
-        queue.push(o);
-      }
-    }
-  }
-  // Longest climb available in each connected structure: short bridges only arch a little.
-  for (const start of nodes.values()) {
-    if (start.reach !== undefined) continue;
-    const group = [start];
-    start.reach = 0;
-    let reach = 0;
-    for (const v of group) {
+  // Highest each deck can be, climbing at its grade from the landings (`from` = the nearest one).
+  const climbFromLandings = () => {
+    for (const v of nodes.values()) [v.cap, v.from] = v.dist === 0 ? [v.ground + v.raise, v] : [Infinity, null];
+    const queue = [...nodes.values()].filter((v) => v.from);
+    while (queue.length) {
+      const v = queue.shift();
       for (const e of v.edges) {
-        reach = Math.max(reach, (e.a.dist + e.b.dist + e.L) / 2);
-        for (const o of [e.a, e.b]) if (o.reach === undefined) group.push(Object.assign(o, { reach: 0 }));
+        const o = e.a === v ? e.b : e.a;
+        const cap = v.cap + e.L * e.grade;
+        if (o.dist !== 0 && cap < o.cap - 1e-6) {
+          [o.cap, o.from] = [cap, v.from];
+          queue.push(o);
+        }
       }
     }
-    for (const v of group) v.reach = reach;
+  };
+  climbFromLandings();
+  // Short overpasses can't climb high enough on their own: build up the ground they start from.
+  const raises = new Map();
+  for (const e of edges) {
+    if (e.kind === 'foot') continue;
+    for (let i = 1; i < e.pts.length - 1; i++) {
+      const [p, q] = [e.pts[i - 1], e.pts[i + 1]];
+      const len = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+      const level = crossed(e.pts[i], [(q[0] - p[0]) / len, (q[1] - p[1]) / len], e.layer);
+      if (level === null) continue;
+      const need = heightAt(...e.pts[i]) + HEADROOM + level * LEVEL_H;
+      for (const [v, d] of [[e.a, e.s[i]], [e.b, e.L - e.s[i]]]) {
+        const short = need - (v.cap + d * e.grade);
+        if (v.from && short > 0 && mayRaise(v.from.p)) raises.set(v.from, Math.min(MAX_RAISE, Math.max(short, raises.get(v.from) ?? 0)));
+      }
+    }
   }
+  for (const [v, r] of raises) v.raise = r;
+  climbFromLandings();
+
   // Straight lines between the banks: relax the free nodes, each deck pulling by 1 / length.
   for (const v of nodes.values()) {
-    v.base = v.ground;
+    v.base = v.ground + v.raise;
     v.c = v.edges.reduce((sum, e) => sum + e.c, 0) / v.edges.length;
   }
   const free = [...nodes.values()].filter((v) => !v.fixed);
@@ -271,7 +309,6 @@ export function solveBridges(lines, groundKeys, heightAt) {
     e.deck = pts.map((_, i) => {
       const u = s[i];
       const c = e.c + (a.c - e.c) * Math.max(0, 1 - u / blend) + (b.c - e.c) * Math.max(0, 1 - (L - u) / blend);
-      const up = climb(Math.min(a.dist + u, b.dist + L - u), Math.min(c * RAMP, a.reach));
       // Terrain bumps below the deck are averaged out, except at the nodes other decks share.
       const r = Math.min(20, u, L - u);
       let sum = 0;
@@ -279,15 +316,21 @@ export function solveBridges(lines, groundKeys, heightAt) {
       for (let j = i; j >= 0 && u - s[j] <= r; j--) [sum, n] = [sum + raw[j], n + 1];
       for (let j = i + 1; j < pts.length && s[j] - u <= r; j++) [sum, n] = [sum + raw[j], n + 1];
       const base = a.base + ((b.base - a.base) * u) / L;
-      const clear = Math.min(c, e.arch * a.reach) * up;
-      const y = Math.max(base + Math.min(0.6, clear), sum / n + clear, raw[i] + 0.3 * up);
-      return (i === 0 ? Math.max(y, a.ground + clear) : i === pts.length - 1 ? Math.max(y, b.ground + clear) : y) + e.lift;
+      const cap = Math.min(a.cap + u * e.grade, b.cap + (L - u) * e.grade);
+      return Math.max(base, Math.min(sum / n + c, cap));
     });
+    // Round off the crests and dips, then keep clear of the ground.
+    for (let k = 0; k < 4; k++) e.deck = e.deck.map((y, i, d) => (i && i < d.length - 1 ? (d[i - 1] + 2 * y + d[i + 1]) / 4 : y));
+    e.deck = e.deck.map((y, i) => Math.max(y, raw[i] + Math.min(0.3, 0.1 * Math.min(s[i], L - s[i]))) + e.lift);
+  }
+  fillSags(edges);
+  for (const e of edges) {
+    const { L, s, pts, raw } = e;
     const end = pts.length - 1;
     const shift = [0, end].map((i, k) => {
       const near = e.border?.[k];
       if (near === undefined) return 0;
-      return raw[i] + Math.min(e.c, e.arch * 2 * near) * climb(near, e.c * RAMP) + e.lift - e.deck[i];
+      return raw[i] + Math.min(LEVEL_H, near * e.grade) + e.lift - e.deck[i];
     });
     const ease = Math.min(EDGE_EASE, L);
     e.deck = e.deck.map((y, i) => y + shift[0] * Math.max(0, 1 - s[i] / ease) + shift[1] * Math.max(0, 1 - (L - s[i]) / ease));
@@ -298,7 +341,41 @@ export function solveBridges(lines, groundKeys, heightAt) {
   }
   const landings = new Map();
   for (const l of lines) {
-    for (const i of [0, l.pts.length - 1]) if (nodes.get(l.keys[i]).dist === 0) landings.set(`${l.pts[i]}`, l.deckAt(...l.pts[i]) - l.lift);
+    for (const i of [0, l.pts.length - 1]) {
+      const v = nodes.get(l.keys[i]);
+      if (v.dist === 0) landings.set(l.keys[i], { at: `${l.pts[i]}`, y: l.deckAt(...l.pts[i]) - l.lift, raise: v.raise });
+    }
   }
   return landings;
+}
+
+/**
+ * Embankments: how far the vertices of the ground roads around raised landings are lifted, falling
+ * off along the roads. lines: [{ pts, keys }]. Returns a Map from vertex id to meters.
+ */
+export function spreadRaises(landings, lines) {
+  const raise = new Map();
+  for (const [k, { raise: r }] of landings) if (r > 0.05) raise.set(k, r);
+  if (!raise.size) return raise;
+  const links = new Map();
+  const link = (k, o, d) => (links.get(k) ?? links.set(k, []).get(k)).push([o, d]);
+  for (const { pts, keys } of lines) {
+    for (let i = 1; i < pts.length; i++) {
+      const d = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      link(keys[i], keys[i - 1], d);
+      link(keys[i - 1], keys[i], d);
+    }
+  }
+  const queue = [...raise.keys()];
+  while (queue.length) {
+    const k = queue.shift();
+    for (const [o, d] of links.get(k) ?? []) {
+      const r = raise.get(k) - d * APPROACH;
+      if (r > (raise.get(o) ?? 0) + 1e-6) {
+        raise.set(o, r);
+        queue.push(o);
+      }
+    }
+  }
+  return raise;
 }

@@ -75,6 +75,87 @@ export async function fetchHeightmap(z, x, y) {
   return { grid, wide };
 }
 
+const BED = 0.8; // meters the lake/river bed is drawn below the water
+const BIG = 200; // samples of open water that give a lake its level
+
+/**
+ * Levels the water in the heightmap: elevation data blurs shores, so water drawn on it would climb
+ * the banks. polys: [{ rings: [[{ x, y }]], still }] in tile units (0..extent), `still` = lake or sea.
+ * Rivers take the lowest height nearby. Every step looks at most 4 samples away: that much of the
+ * neighbours' water is in the tile, so both sides of a tile edge agree.
+ * Changes heights.grid / wide and returns { surface, bed }: `wide` samples of the water surface, and
+ * `grid` samples for the terrain mesh, dug out below the water.
+ */
+export function levelWater(heights, polys, extent) {
+  const { grid, wide } = heights;
+  const N = Math.round(Math.sqrt(grid.length));
+  const W = Math.round(Math.sqrt(wide.length));
+  const unit = extent / (N - 1);
+  const wet = new Uint8Array(W * W);
+  const flat = new Float32Array(W * W).fill(NaN);
+  for (const { rings, still } of polys) {
+    const own = [];
+    for (let j = 0; j < W; j++) {
+      const y = (j - MARGIN) * unit + 0.01; // never exactly on a vertex
+      const xs = [];
+      for (const r of rings) {
+        for (let i = 0, k = r.length - 1; i < r.length; k = i++) {
+          if (r[i].y > y !== r[k].y > y) xs.push(r[i].x + ((y - r[i].y) / (r[k].y - r[i].y)) * (r[k].x - r[i].x));
+        }
+      }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        for (let i = Math.max(0, Math.ceil(xs[k] / unit + MARGIN)); i <= Math.min(W - 1, xs[k + 1] / unit + MARGIN); i++) own.push(j * W + i);
+      }
+    }
+    for (const k of own) wet[k] = 1;
+    if (still && own.length > BIG) {
+      const level = own.map((k) => wide[k]).sort((a, b) => a - b)[own.length >> 1];
+      for (const k of own) flat[k] = level;
+    }
+  }
+  /** fn(sample) for the wet samples within r of k. */
+  const around = (k, r, fn) => {
+    const [ci, cj] = [k % W, Math.floor(k / W)];
+    for (let j = Math.max(0, cj - r); j <= Math.min(W - 1, cj + r); j++) {
+      for (let i = Math.max(0, ci - r); i <= Math.min(W - 1, ci + r); i++) if (wet[j * W + i]) fn(j * W + i);
+    }
+  };
+  const mean = (from, k) => {
+    let [sum, n] = [0, 0];
+    around(k, 1, (q) => ([sum, n] = [sum + from[q], n + 1]));
+    return n ? sum / n : null;
+  };
+  const low = new Float32Array(W * W);
+  for (let k = 0; k < W * W; k++) {
+    if (!wet[k]) continue;
+    low[k] = Infinity;
+    around(k, 2, (q) => (low[k] = Math.min(low[k], wide[q])));
+  }
+  const level = new Float32Array(W * W);
+  for (let k = 0; k < W * W; k++) if (wet[k]) level[k] = Number.isNaN(flat[k]) ? mean(low, k) : flat[k];
+  const surface = new Float32Array(wide);
+  const ground = new Float32Array(wide);
+  for (let k = 0; k < W * W; k++) {
+    if (wet[k]) {
+      surface[k] = wide[k] = level[k];
+      ground[k] = level[k] - BED;
+      continue;
+    }
+    const shore = mean(level, k); // the water plane runs on under the bank, which never lies below it
+    if (shore === null) continue;
+    surface[k] = shore;
+    ground[k] = wide[k] = Math.max(wide[k], shore + 0.1);
+  }
+  const bed = new Float32Array(grid.length);
+  for (let j = 0; j < N; j++) {
+    const at = (j + MARGIN) * W + MARGIN;
+    grid.set(wide.subarray(at, at + N), j * N);
+    bed.set(ground.subarray(at, at + N), j * N);
+  }
+  return { surface, bed };
+}
+
 /** Bounds covered by the `wide` samples of a tile. */
 export function wideBounds({ minE, maxE, minN, maxN }, { grid }) {
   const cells = Math.round(Math.sqrt(grid.length)) - 1;

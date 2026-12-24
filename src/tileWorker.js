@@ -8,12 +8,12 @@ import { tileToLonLat, tileBounds } from './tilemath.js';
 import { Mesher, addWalls, addRibbon, addEndCap, fillPolygon, densify, offsetLine, gaps, COLORS, hash01 } from './meshing.js';
 import { PALETTES, POI_KIND, ZONE_KIND, classify, regionAt, pitchedRoof, pick } from './buildingStyle.js';
 import { placeSigns } from './signPlacement.js';
-import { fetchHeightmap, wideBounds, makeHeightSampler, buildTerrainMesh } from './terrain.js';
+import { fetchHeightmap, levelWater, wideBounds, makeHeightSampler, buildTerrainMesh } from './terrain.js';
 import {
-  Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, addRoadSkirts,
+  Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, profileSampler, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
-import { LineIndex, fitWidth, onOtherRoad, surfaceUnder, solveBridges } from './roadNetwork.js';
+import { LineIndex, fitWidth, onOtherRoad, surfaceUnder, solveBridges, spreadRaises } from './roadNetwork.js';
 
 // OpenMapTiles transportation class -> road width (m). Missing = not drawn.
 const ROAD_WIDTH = {
@@ -38,11 +38,12 @@ const FURNITURE_COLLISION = { busStop: [1.7, 0.9], bollard: [0.15, 0.15], phone:
 // Height above the terrain for draped layers (meters), stacked so they don't z-fight.
 const LIFT = {
   farmland: 0.05, wetland: 0.05, sand: 0.05, rock: 0.05, ice: 0.05, water: 0.07, park: 0.08, wood: 0.08,
-  apron: 0.1, pitch: 0.14, plaza: 0.14, taxiway: 0.16, foot: 0.18, runway: 0.19, road: 0.22,
+  apron: 0.1, pitch: 0.14, plaza: 0.14, poolside: 0.19, pool: 0.24, taxiway: 0.16, foot: 0.18, runway: 0.19, road: 0.22,
 };
 const LANDCOVER_KIND = { wood: 'wood', grass: 'park', farmland: 'farmland', wetland: 'wetland', sand: 'sand', rock: 'rock', ice: 'ice' };
 const WATERWAY_WIDTH = { river: 10, canal: 6, stream: 2.5, drain: 1.5, ditch: 1 };
 const AEROWAY_WIDTH = { runway: 45, taxiway: 18 };
+const NEAR = 150; // meters within which buildings hint at each other's height
 const PASSAGE_H = 4.2; // headroom of archways through buildings
 const PASSAGE_MAX = 250; // meters; longer "tunnels" without a layer are real ones
 const SHARED_BAND = 24; // meters either side of a tile edge that both tiles know for certain
@@ -64,10 +65,12 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const { project } = makeProjection(origin.lat, origin.lon);
   const region = regionAt(origin);
   const bounds = tileBounds(x, y, project, z);
+  const tile = buffer ? new VectorTile(new PbfReader(new Uint8Array(buffer))) : null; // null: empty tile
+  const water = heights ? levelWater(heights, waterRings(tile), tile?.layers.water?.extent ?? 4096) : null;
   const heightAt = heights ? makeHeightSampler(heights.wide, wideBounds(bounds, heights)) : () => 0;
   const lifted = (dy) => (e, n) => heightAt(e, n) + dy;
-  const terrain = heightmap ? buildTerrainMesh(heightmap, bounds) : null;
-  const tile = buffer ? new VectorTile(new PbfReader(new Uint8Array(buffer))) : null; // null: empty tile
+  const waterAt = water ? makeHeightSampler(water.surface, wideBounds(bounds, heights)) : heightAt;
+  const terrain = heightmap ? buildTerrainMesh(water.bed, bounds) : null;
 
   const walls = new Mesher(); // apartments, houses, landmarks
   const shopWalls = new Mesher();
@@ -119,7 +122,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const treeAreas = [];
   const addArea = (f, E, toLocal, kind) => {
     for (const poly of polygons(f, E, toLocal)) {
-      fillPolygon(areas, poly, lifted(LIFT[kind]), COLORS[kind], AREA_MAX_EDGE);
+      fillPolygon(areas, poly, kind === 'water' ? (e, n) => waterAt(e, n) + LIFT.water : lifted(LIFT[kind]), COLORS[kind], AREA_MAX_EDGE);
       map.areas.push({ poly, kind });
       if (kind === 'wood' || kind === 'park') treeAreas.push({ poly, kind });
     }
@@ -140,7 +143,19 @@ async function buildTile({ z, x, y, buffer, origin }) {
   });
   const waterPolys = [];
   each('water', (f, E, toLocal) => {
-    if (f.properties.class === 'swimming_pool' || f.properties.brunnel === 'tunnel') return;
+    if (f.properties.brunnel === 'tunnel') return;
+    if (f.properties.class === 'swimming_pool') {
+      const before = map.areas.length;
+      addArea(f, E, toLocal, 'pool');
+      // Paved surround; also keeps trees and lamps out of the water.
+      for (const { poly } of map.areas.slice(before)) {
+        const edge = [...poly.outer, poly.outer[0]];
+        addRibbon(areas, edge, 3, lifted(LIFT.poolside), COLORS.poolside);
+        occ.addRoad(edge, 1.5);
+        occ.addBuilding(poly.outer);
+      }
+      return;
+    }
     const before = map.areas.length;
     addArea(f, E, toLocal, 'water');
     for (const a of map.areas.slice(before)) waterPolys.push(a.poly.outer);
@@ -208,6 +223,8 @@ async function buildTile({ z, x, y, buffer, origin }) {
   const aisles = [];
   const items = []; // every line to draw, cut to the tile
   const bridgeLines = [];
+  const groundLines = []; // uncut car roads on the ground: { pts, keys }
+  const crossable = new LineIndex(); // roads and railways a bridge may pass over
   const groundKeys = new Set(); // tile vertices of lines on the ground: where bridges come down
   each('transportation', (f, E, toLocal) => {
     const { class: cls, subclass, brunnel, ramp, oneway, layer: lyr, service, indoor } = f.properties;
@@ -237,16 +254,21 @@ async function buildTile({ z, x, y, buffer, origin }) {
       if (raw.length < 2) continue;
       const keys = raw.map((q) => q.x * 65536 + q.y);
       let deck = null;
+      let source = null;
       if (bridge) {
         const beyond = (q) => q.x <= -TILE_BUFFER || q.y <= -TILE_BUFFER || q.x >= E + TILE_BUFFER || q.y >= E + TILE_BUFFER;
         const { line, crossings } = splitAtEdges(raw, E);
         deck = {
-          pts: line.map(toLocal), keys: line.map((q) => q.x * 65536 + q.y), layer: lyr, foot: base.foot, width, lift,
+          pts: line.map(toLocal), keys: line.map((q) => q.x * 65536 + q.y), layer: lyr, kind: rail ? 'rail' : base.foot ? 'foot' : 'road', width, lift,
           extent: E, open: [beyond(raw[0]), beyond(raw[raw.length - 1])], edges: crossings.map((i) => ({ i, line })),
         };
         bridgeLines.push(deck);
       } else {
         for (const k of keys) groundKeys.add(k);
+        if (!base.foot && !tunnel) {
+          source = { pts: raw.map(toLocal), keys };
+          groundLines.push(source);
+        }
       }
       for (const piece of clipLine(raw, E)) {
         if (piece.length < 2) continue;
@@ -260,7 +282,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
           passage = true;
         }
         const inner = (q) => q.x > 0 && q.y > 0 && q.x < E && q.y < E;
-        items.push({ ...base, pts, deck, passage, caps: [inner(piece[0]), inner(piece[piece.length - 1])] });
+        items.push({ ...base, pts, deck, source, passage, caps: [inner(piece[0]), inner(piece[piece.length - 1])] });
       }
     }
   });
@@ -282,7 +304,23 @@ async function buildTile({ z, x, y, buffer, origin }) {
       }
     }
   }
-  const landings = solveBridges(bridgeLines, groundKeys, heightAt);
+  for (const l of groundLines) crossable.add(l.pts, 0);
+  for (const l of bridgeLines) if (l.kind !== 'foot') crossable.add(l.pts, Math.max(1, l.layer ?? 1));
+  /** Level of the highest line crossing below a deck at p, or null. Lines merging at a shallow angle don't count. */
+  const crossed = (p, d, layer) => {
+    let level = null;
+    crossable.near(p, 7, (seg, across, along) => {
+      if (seg.data >= layer || across > 7 || along < 0 || along > seg.len) return;
+      if (Math.abs(d[0] * seg.dir[1] - d[1] * seg.dir[0]) > 0.35) level = Math.max(level ?? 0, seg.data);
+    });
+    return level;
+  };
+  const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n) > 50;
+  const landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland);
+  const raises = spreadRaises(landings, groundLines);
+  const landingAt = new Map([...landings.values()].map((v) => [v.at, v.y]));
+  /** Embankment height along an item, or null when it has none. */
+  const raiseOf = ({ source }) => (source?.keys.some((k) => raises.has(k)) ? profileSampler(source.pts, source.keys.map((k) => raises.get(k) ?? 0), 0) : null);
 
   const roadIndex = new LineIndex();
   const carItems = items.filter((r) => !r.foot && !r.rail);
@@ -305,7 +343,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
     const { cls, subclass, width, lift, rail, foot, bridge, aisle, oneway, passage } = r;
     lineId++;
     const pts = densify(r.pts, 6);
-    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, rail ? undefined : (p) => landings.get(`${p}`) ?? surfaceUnder(p, profiled));
+    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, (p) => landingAt.get(`${p}`) ?? (rail ? null : surfaceUnder(p, profiled)), raiseOf(r));
     const yAt = bridge ? r.deck.deckAt : ground.at;
     r.yAt = yAt;
     if (ground) r.exactY = ground.exact;
@@ -480,6 +518,19 @@ async function buildTile({ z, x, y, buffer, origin }) {
     }
   }
 
+  const builtUp = new Occupancy();
+  for (const b of footprints) builtUp.addBuilding(b.outer);
+  // Buildings with a known height, to estimate the others from.
+  const known = new Map(); // "x,y" cell -> [{ at, h, area }]
+  const cellOf = (v) => Math.floor(v / NEAR);
+  for (const b of footprints) {
+    const { render_height: h = 5, render_min_height: min = 0 } = b.props;
+    const area = footprintArea(b);
+    if (h === 5 || min > 0 || b.parent || area < 45) continue;
+    const k = `${cellOf(b.at[0])},${cellOf(b.at[1])}`;
+    known.set(k, [...(known.get(k) ?? []), { at: b.at, h, area }]);
+  }
+
   for (const b of footprints) drawBuilding(b);
   passageLines.forEach(addPassageLining);
 
@@ -498,6 +549,31 @@ async function buildTile({ z, x, y, buffer, origin }) {
     return all ? covered / all : 1;
   }
 
+  /** Height for a building without one: like nearby buildings of a similar size, else by its size. */
+  function likelyHeight(b, area) {
+    const p = b.at ?? innerPoint(b);
+    if (area < 45) return guessHeight(area, b.seed); // sheds and garages
+    const near = [];
+    for (let x = cellOf(p[0]) - 1; x <= cellOf(p[0]) + 1; x++) {
+      for (let y = cellOf(p[1]) - 1; y <= cellOf(p[1]) + 1; y++) {
+        for (const q of known.get(`${x},${y}`) ?? []) if (Math.hypot(q.at[0] - p[0], q.at[1] - p[1]) < NEAR) near.push([Math.abs(Math.log(q.area / area)), q.h]);
+      }
+    }
+    if (near.length >= 3) {
+      const alike = near.sort((q, r) => q[0] - r[0]).slice(0, 7).map((q) => q[1]).sort((q, r) => q - r);
+      return alike[(alike.length >> 1) + Math.round(hash01(b.seed) * 2 - 1)] ?? alike[alike.length >> 1]; // near the median, not all equal
+    }
+    // Town blocks stand taller than detached buildings of the same size.
+    return guessHeight(area, b.seed) + (area >= 80 && occupied(p) > 0.3 ? 5 : 0);
+  }
+
+  /** Share of the ground around p covered by buildings. */
+  function occupied(p) {
+    let hit = 0;
+    for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) if (builtUp.inBuilding([p[0] + i * 18, p[1] + j * 18])) hit++;
+    return hit / 49;
+  }
+
   /** What a whole building (parts included) is: { style, seed, base }. */
   function describe(b) {
     if (b.info) return b.info;
@@ -507,7 +583,7 @@ async function buildTile({ z, x, y, buffer, origin }) {
     let h = p.render_height ?? 5;
     // OpenMapTiles uses exactly 5 m when OSM has no height/levels: guess from the footprint size
     // (a split building's area is unknown, but it's big).
-    if (h === 5 && min === 0) h = guessHeight(b.cut ? 2000 : area, b.seed);
+    if (h === 5 && min === 0) h = b.cut ? guessHeight(2000, b.seed) : likelyHeight(b, area);
     const inside = poisInside(b.outer);
     const pois = new Set(inside.map((q) => q.kind));
     const colour = tagColour(p.colour);
@@ -625,7 +701,7 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       if (i === 0 && !r.passage && r.caps[0]) back.push([L[0], R[0]]);
       if (i === pts.length - 2 && !r.passage && r.caps[1]) back.push([L[1], R[1]]);
       for (const [p, q] of [L, R, ...back]) {
-        if (inPassage([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], r)) continue; // another street joins here
+        if ([0, 0.5, 1].some((t) => inPassage([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t], r))) continue; // another street joins here
         quad([p[0], y0 - 0.5, p[1]], [q[0], y0 - 0.5, q[1]], [q[0], top, q[1]], [p[0], top, p[1]]);
         collision.push(p[0], -p[1], q[0], -q[1], y0 - 1, top);
       }
@@ -732,6 +808,7 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
   // Parked cars sit on the street slope: height, pitch and roll from the ground under the wheels.
   // yAt: surface height incl. lift (kerb bays: the street's profile; car parks: the terrain).
   const addCar = (p, d, yAt = lifted(LIFT.road)) => {
+    if ([-2, 0, 2].some((u) => [-0.8, 0.8].some((v) => occ.onCarRoad([p[0] + d[0] * u - d[1] * v, p[1] + d[1] * u + d[0] * v])))) return;
     const rot = Math.atan2(d[1], d[0]);
     const at = (u, v) => yAt(p[0] + d[0] * u + d[1] * v, p[1] + d[1] * u - d[0] * v); // v = to the right
     const hf = at(1.35, 0);
@@ -807,6 +884,27 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
 }
 
 // --- Geometry decoding + clipping ---------------------------------------------------------
+
+const STILL_WATER = new Set(['lake', 'ocean', 'pond', 'dock']);
+
+/** Water polygons in tile units, uncut (they reach into the buffer): [{ rings, still }]. */
+function waterRings(tile) {
+  const l = tile?.layers.water;
+  const out = [];
+  for (let i = 0; i < (l?.length ?? 0); i++) {
+    const f = l.feature(i);
+    const { class: cls, brunnel } = f.properties;
+    if (f.type !== 3 || cls === 'swimming_pool' || brunnel === 'tunnel') continue;
+    // One entry per polygon: separate lakes in one feature have their own levels.
+    for (const raw of f.loadGeometry()) {
+      let area = 0;
+      for (let a = 0, b = raw.length - 1; a < raw.length; b = a++) area += (raw[b].x - raw[a].x) * (raw[b].y + raw[a].y);
+      if (area > 0) out.push({ rings: [raw], still: STILL_WATER.has(cls) });
+      else out[out.length - 1]?.rings.push(raw);
+    }
+  }
+  return out;
+}
 
 /** MVT polygon feature -> [{ outer, holes }] clipped to the tile, outer CCW / holes CW (east/north). */
 function polygons(f, E, toLocal) {
@@ -952,7 +1050,7 @@ function lines(f, E, toLocal) {
 
 /** Height for buildings without height data: small footprints are houses, big ones are blocks. */
 function guessHeight(area, seed) {
-  const [lo, hi] = area < 45 ? [2.6, 3.2] : area < 150 ? [3.5, 7] : area < 400 ? [6, 10] : area < 1500 ? [9, 16] : [10, 20];
+  const [lo, hi] = area < 45 ? [2.6, 3.2] : area < 150 ? [5, 8] : area < 400 ? [7, 11] : area < 1500 ? [9, 16] : [10, 20];
   return lo + hash01(seed) * (hi - lo);
 }
 
@@ -1071,6 +1169,7 @@ const MAP_STYLE = {
   park: '#b9d49c',
   wood: '#9fc283',
   water: '#9cc3e6',
+  pool: '#6fd0e6',
   sand: '#e8ddb5',
   rock: '#cfcac0',
   ice: '#f0f5f8',
@@ -1102,7 +1201,7 @@ function drawMinimap(map, { minE, maxE, minN, maxN }) {
 
   g.fillStyle = MAP_STYLE.ground;
   g.fillRect(0, 0, cv.width, cv.height);
-  for (const kind of ['farmland', 'wetland', 'sand', 'rock', 'ice', 'park', 'wood', 'pitch', 'water', 'apron', 'taxiway', 'runway', 'plaza']) {
+  for (const kind of ['farmland', 'wetland', 'sand', 'rock', 'ice', 'park', 'wood', 'pitch', 'water', 'pool', 'apron', 'taxiway', 'runway', 'plaza']) {
     g.beginPath();
     for (const a of map.areas) {
       if (a.kind !== kind) continue;

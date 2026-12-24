@@ -250,9 +250,10 @@ const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten b
  * and shared by the whole cross-section. Never more than DIP below the terrain under the road
  * (no ground poking through). Ends are not smoothed, so roads meeting at a junction match there.
  * pinAt(p) = height of a road already there (or null): this one meets it and eases off over PIN_EASE.
+ * raiseAt(e, n) = height of the embankment the road runs on, if any.
  * Returns { pts, y, at(e, n), exact(e, n) } with pts densified and lift included.
  */
-export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null) {
+export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, raiseAt = null) {
   const pts = densify(line, 6);
   const s = polylineLengths(pts);
   const L = s[s.length - 1];
@@ -276,6 +277,7 @@ export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null) {
     }
     return Math.max(sum / wsum, h - DIP) + lift;
   });
+  if (raiseAt) pts.forEach((p, i) => (y[i] += raiseAt(p[0], p[1])));
   const pins = [];
   pts.forEach((p, i) => {
     const h = pinAt(p);
@@ -413,14 +415,14 @@ export class Occupancy {
   }
 
   /** Nearest road segment: { dist, foot, dir, halfW, info } or null. */
-  nearestRoad(p, maxDist = 30) {
+  nearestRoad(p, maxDist = 30, accept = null) {
     let best = null;
     this.#cells(p[0] - maxDist, p[1] - maxDist, p[0] + maxDist, p[1] + maxDist, (k) => {
       for (const s of this.roads.get(k) ?? []) {
         const dx = s.b[0] - s.a[0];
         const dy = s.b[1] - s.a[1];
         const len2 = dx * dx + dy * dy;
-        if (len2 < 1e-6) continue;
+        if (len2 < 1e-6 || (accept && !accept(s))) continue;
         const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / len2));
         const foot = [s.a[0] + dx * t, s.a[1] + dy * t];
         const dist = Math.hypot(p[0] - foot[0], p[1] - foot[1]);
@@ -451,6 +453,12 @@ export class Occupancy {
       }
     });
     return hit;
+  }
+
+  /** On the carriageway of a street, or within `margin` of it (paths and railways don't count). */
+  onCarRoad(p, margin = 0) {
+    const road = this.nearestRoad(p, 12, (s) => s.info?.road);
+    return !!road && road.dist < road.halfW + margin;
   }
 
   nearPoint(p, r) {
@@ -627,7 +635,7 @@ export function placeFurniture(item, occ, addProp) {
     if (type !== 'fuel' && road.dist < min) p = [road.foot[0] + right[0] * min, road.foot[1] + right[1] * min];
     rot = Math.atan2(d[1], d[0]);
   }
-  if (occ.nearPoint(p, 0.4)) return false;
+  if (occ.nearPoint(p, 0.4) || (type !== 'fuel' && occ.onCarRoad(p, 0.4))) return false;
   addProp(type, p, rot);
   occ.addPoint(p, FURNITURE_SIZE[type] ?? 0.4);
   return true;

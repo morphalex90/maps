@@ -23,7 +23,7 @@ export const pick = (list, seed) => list[Math.floor(hash01(seed) * list.length) 
 export const POI_KIND = {
   worship: new Set(['place_of_worship']),
   monument: new Set(['monument']),
-  civic: new Set(['museum', 'castle', 'town_hall', 'library', 'school', 'college', 'hospital', 'theatre', 'police', 'prison', 'courthouse']),
+  civic: new Set(['museum', 'castle', 'town_hall', 'library', 'school', 'college', 'hospital', 'theatre', 'sports_centre', 'swimming_pool', 'swimming', 'stadium', 'police', 'prison', 'courthouse']),
   shop: new Set([
     'shop', 'restaurant', 'cafe', 'clothing_store', 'grocery', 'fast_food', 'ice_cream', 'bar', 'beer',
     'bank', 'pharmacy', 'bakery', 'butcher', 'hairdresser', 'alcohol_shop', 'laundry', 'bicycle', 'car',

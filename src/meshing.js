@@ -12,6 +12,8 @@ export const COLORS = {
   park: c('#7fa65a'),
   wood: c('#557a3c'),
   water: c('#4f86b8'),
+  pool: c('#45c3dd'),
+  poolside: c('#e4ded2'),
   sand: c('#d9c998'),
   rock: c('#9b968d'),
   ice: c('#e8eff3'),
