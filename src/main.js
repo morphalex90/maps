@@ -294,7 +294,7 @@ async function start() {
     if (hudTimer <= 0) {
       hudTimer = 0.2;
       updateHud(world, car);
-      streetLabels.update(car.position.x, car.position.z);
+      streetLabels.update(car.position.x, car.position.z, camera);
     }
     dashboard.track(car.position.x, car.position.z);
     dashboard.draw(dt, car);

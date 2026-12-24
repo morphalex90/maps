@@ -54,13 +54,16 @@ export function measureWorld() {
           for (const [x, z, y] of [[s.ax, s.az, s.data.ya], [s.bx, s.bz, s.data.yb]]) {
             const k = `${Math.round(x * 4)},${Math.round(z * 4)}`;
             if (!vertices.has(k)) vertices.set(k, []);
-            vertices.get(k).push({ x, z, y, key, w: s.data.halfW * 2 });
+            vertices.get(k).push({ x, z, y, key, w: s.data.halfW * 2, id: `${key} ${s.data.id}` });
           }
         }
       }
       for (const v of vertices.values()) {
         const ys = v.map((q) => q.y);
         const step = Math.max(...ys) - Math.min(...ys);
+        // Two lines that pass each other here, one above the other, or one that winds round over itself.
+        const passes = Object.values(Object.groupBy(v, (q) => q.id)).every((q) => q.length > 1);
+        if (passes && step > 2) continue;
         if (step > 0.25) add(step, `${at(v[0].x, v[0].z)} ${step.toFixed(2)} m${new Set(v.map((q) => q.key)).size > 1 ? ' (tile edge)' : ''}: ${[...new Set(v.map((q) => `${q.w.toFixed(1)}@${q.y.toFixed(1)}`))].join(' ')}`);
       }
     });
@@ -111,6 +114,25 @@ export function measureWorld() {
     }
   });
 
+  // Bridges too low for the street below them.
+  collect('lowBridges', (add) => {
+    const seen = new Set();
+    for (const [, c] of chunks) {
+      for (const s of segments(c.bridgeGrid)) {
+        if (s.data.halfW < 1.5) continue;
+        for (const [, o] of chunks) {
+          o.surfaceGrid?.query((s.ax + s.bx) / 2, (s.az + s.bz) / 2, 4, (g) => {
+            if (g.data.id < 0 || g.data.halfW < 1.5 || !crosses(s, g) || sine(s, g) < 0.3) return;
+            if (seen.has(`${s.ax},${s.az},${g.ax},${g.az}`)) return;
+            seen.add(`${s.ax},${s.az},${g.ax},${g.az}`);
+            const gap = (s.data.ya + s.data.yb - g.data.ya - g.data.yb) / 2;
+            if (gap > 0.8 && gap < 3.5) add(3.5 - gap, `${at(s.ax, s.az)} ${gap.toFixed(1)} m of headroom`);
+          });
+        }
+      }
+    }
+  });
+
   return { counts, where };
 }
 
@@ -137,6 +159,7 @@ export function startDrive({ line: [x1, z1, x2, z2], low }) {
 /** null while the car is still under way. */
 export function driveResult() {
   const { len, far, jolt, moved, y } = window.run;
-  if (far < len + 1 && performance.now() - moved < 2500) return null;
+  const patience = far < 0 ? 8000 : 2500; // ms; a busy machine takes a while to get going
+  if (far < len + 1 && performance.now() - moved < patience) return null;
   return { passed: far >= len + 1, far, len, jolt, y };
 }

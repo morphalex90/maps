@@ -11,9 +11,9 @@ import {
   Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, profileSampler, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
-import { LineIndex, fitWidth, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises } from './roadNetwork.js';
-import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, clipLine, lerp } from './roadLines.js';
-import { decodeTile, keepTile } from './neighbours.js';
+import { LineIndex, segDist, fitWidth, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises } from './roadNetwork.js';
+import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, splitSelf, clipLine, lerp } from './roadLines.js';
+import { decodeTile, keepTile, openTunnels, tunnelId } from './neighbours.js';
 import { seamHeights, wideNetwork } from './seams.js';
 import { planTunnels, Trenches } from './underpass.js';
 
@@ -40,6 +40,7 @@ const LANDCOVER_KIND = { wood: 'wood', grass: 'park', farmland: 'farmland', wetl
 const WATERWAY_WIDTH = { river: 10, canal: 6, stream: 2.5, drain: 1.5, ditch: 1 };
 const AEROWAY_WIDTH = { runway: 45, taxiway: 18 };
 const NEAR = 150; // meters: cells of buildings that hint at each other's height
+const SELF_JOIN = 3; // tile units within which a line's end lies on another part of it
 const REACH = 2; // cells
 const PASSAGE_H = 4.2; // headroom of archways through buildings
 const ROAD_CLEAR = 1.7; // half the width kept free of obstacles along every road
@@ -78,6 +79,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   const roads = new Mesher();
   const markings = new Mesher();
   const areas = new Mesher();
+  const waters = new Mesher();
   const collision = []; // walls: ax, az, bx, bz, bottom y, top y
   const trenchWalls = []; // the same, from half a meter below the trench floor
   const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth, line id
@@ -118,10 +120,18 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   };
 
   // --- Areas: water, green, pedestrian squares -------------------------------------------
+  // Green and paved areas overlap in the data. They are painted over each other in this order and don't
+  // hide each other by depth (see world.js): paved ones last, among natural ones small over large.
+  const PAINT = ['poolside', 'pool', 'apron', 'pitch', 'plaza', 'taxiway', 'runway'];
+  const paints = []; // { kind, size (m2), draw }
   const treeAreas = [];
   const addArea = (f, E, toLocal, kind) => {
     for (const poly of polygons(f, E, toLocal)) {
-      fillPolygon(areas, poly, kind === 'water' ? (e, n) => waterAt(e, n) + LIFT.water : lifted(LIFT[kind]), COLORS[kind], AREA_MAX_EDGE);
+      if (kind === 'water') fillPolygon(waters, poly, (e, n) => waterAt(e, n) + LIFT.water, COLORS.water, AREA_MAX_EDGE);
+      else {
+        const draw = () => fillPolygon(areas, poly, lifted(LIFT[kind]), COLORS[kind], AREA_MAX_EDGE);
+        paints.push({ kind, size: Math.abs(signedArea(poly.outer)), draw });
+      }
       map.areas.push({ poly, kind });
       if (kind === 'wood' || kind === 'park') treeAreas.push({ poly, kind });
     }
@@ -149,7 +159,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       // Paved surround; also keeps trees and lamps out of the water.
       for (const { poly } of map.areas.slice(before)) {
         const edge = [...poly.outer, poly.outer[0]];
-        addRibbon(areas, edge, 3, lifted(LIFT.poolside), COLORS.poolside);
+        paints.push({ kind: 'poolside', size: 0, draw: () => addRibbon(areas, edge, 3, lifted(LIFT.poolside), COLORS.poolside) });
         occ.addRoad(edge, 1.5);
         occ.addBuilding(poly.outer);
       }
@@ -168,7 +178,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       const m = pts[pts.length >> 1];
       const mid = pts.length === 2 ? [(pts[0][0] + m[0]) / 2, (pts[0][1] + m[1]) / 2] : m;
       if (waterPolys.some((w) => pointInRing(mid, w))) continue;
-      addRibbon(areas, pts, width, lifted(LIFT.water), COLORS.water);
+      addRibbon(waters, pts, width, lifted(LIFT.water), COLORS.water);
       map.water.push({ pts, width });
     }
   });
@@ -227,7 +237,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   const tunnels = []; // car tunnels
   const addItems = (base, raw, E, toLocal, more) => {
     const inner = (q) => q.x > 0 && q.y > 0 && q.x < E && q.y < E;
-    for (const piece of clipLine(raw, E)) {
+    for (const piece of clipLine(raw, E).flatMap((p) => (base.bridge || base.tunnel ? [p] : splitSelf(p, SELF_JOIN)))) {
       if (piece.length < 2) continue;
       const pts = piece.map(toLocal);
       const item = { ...base, ...more, pts, caps: [inner(piece[0]), inner(piece[piece.length - 1])] };
@@ -248,14 +258,16 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     }
     const type = f.type === 2 ? classifyLine(f.properties) : null;
     if (!type) return;
-    const { width, rail, foot, tunnel, bridge, aisle, kind } = type;
+    const { width, rail, foot, bridge, aisle, kind } = type;
     const lift = rail ? (subclass === 'tram' ? LIFT.road : LIFT.foot) : foot ? LIFT.foot : LIFT.road;
-    const base = {
-      cls, subclass, width, lift, rail, bridge, tunnel, aisle, foot, layer: lyr, oneway: oneway ?? 0,
+    const common = {
+      cls, subclass, width, lift, rail, bridge, aisle, foot, layer: lyr, oneway: oneway ?? 0,
       level: bridge ? Math.max(1, lyr ?? 1) : 0, minorAccess: cls === 'service' || cls === 'track',
     };
     for (const raw of f.loadGeometry()) {
       if (raw.length < 2) continue;
+      const tunnel = type.tunnel && !openTunnels(tile).has(tunnelId(raw));
+      const base = { ...common, tunnel };
       const keys = raw.map((q) => q.x * 65536 + q.y);
       let deck = null;
       if (bridge) {
@@ -271,10 +283,10 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     }
   });
   const crossed = crossingLevels(groundLines, bridgeLines);
-  const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n) > 50;
+  const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n);
   if (heights) await seamHeights({ z, x, y, tile, tileUrl, project }, bridgeLines);
   const landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland);
-  const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels }, isPassage);
+  const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines }, isPassage);
   const raises = spreadRaises(landings, groundLines);
   const landingAt = new Map([...landings.values()].map((v) => [v.at, v.y]));
 
@@ -282,7 +294,8 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   for (const l of bridgeLines) for (const k of [l.keys[0], l.keys[l.keys.length - 1]]) network.level.add(k);
   const tileOf = ([e, n]) => `${e < bounds.minE ? -1 : e > bounds.maxE ? 1 : 0},${n < bounds.minN ? -1 : n > bounds.maxN ? 1 : 0}`;
   const plan = planTunnels({ ...network, tunnels: network.tunnels.filter((t) => !t.passage && !(t.cls === 'service' && !t.crossed)) }, (await wideHeights(z, x, y, bounds)) ?? heightAt, tileOf);
-  for (const [k, v] of sinkCrossings(bridgeLines, groundLines.filter((l) => !l.rail), ([e, n], d) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n) > d)) {
+  const dips = sinkCrossings(bridgeLines, groundLines, { heightAt, raises, level: network.level, reachable: (p, d) => inland(p) > d });
+  for (const [k, v] of dips) {
     if (v[0] > (plan.sag.get(k)?.[0] ?? 0)) plan.sag.set(k, v);
   }
   for (const [at, h] of plan.portals) landingAt.set(at, h);
@@ -312,14 +325,34 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   // Ground-level lines beside a trench, cut where they would hang over it.
   const cutRoads = new Mesher();
   const cutMarkings = new Mesher();
+  for (const r of items) r.sagAt = r.bridge ? r.deck.sagAt : r.source && !r.rail && !r.underpass ? slopeAlong(r.source, plan.sag) : null;
+  const crossing = new LineIndex(); // whatever may pass over a tunnel's mouth
+  for (const r of items) if (!r.bridge && !r.sagAt && !r.underpass && !r.passage) crossing.add(r.pts, r);
+  const inner = coverCrossings(items, plan.portals, crossing);
   for (const r of items) {
-    r.sagAt = r.bridge ? r.deck.sagAt : r.source && !r.rail && !r.underpass ? slopeAlong(r.source, plan.sag) : null;
     if (!r.sagAt && !r.underpass) continue;
     const ends = [r.pts[0], r.pts[r.pts.length - 1]].map((p) => plan.portals.has(`${p}`));
     const closed = [r.pts[0], r.pts[r.pts.length - 1]].map((p) => !!r.underpass && plan.closed.has(`${p}`));
-    trenches.add(r.pts, r.width, (e, n) => r.yAt(e, n) - r.lift, r.sagAt, ends, closed);
+    const floor = (e, n) => r.yAt(e, n) - r.lift;
+    const [c0, c1] = r.covers ?? [0, 0];
+    if (c0) trenches.add(cutLine(r.pts, 0, c0), r.width, floor, null, [false, true]);
+    if (c1) trenches.add(cutLine(r.pts, c1, Infinity), r.width, floor, null, [true, false]);
+    const mouths = r.underpass ? [r.pts[0], r.pts[r.pts.length - 1]].map((p, i) => ends[i] && !inner.has(`${p}`)) : ends;
+    trenches.add(r.covers ? cutLine(r.pts, c0, c1 || Infinity) : r.pts, r.width, floor, r.sagAt, mouths, closed);
     if (r.sagAt) [r.pts[0], r.pts[r.pts.length - 1]].forEach((p, i) => !ends[i] && r.sagAt(...p) > 0.1 && trenches.addEnd(p, r.width));
   }
+  /** Height of the road that a line joins at p (null = none); one that only passes a road in a trench stays up. */
+  const pinFor = (r, p) => {
+    if (r.rail) return null;
+    const own = heightAt(p[0], p[1]) + (raiseOf(r)?.(p[0], p[1]) ?? 0);
+    const joins = (s, across, along) => Math.hypot(across, along) < 0.3 || Math.hypot(across, along - s.len) < 0.3;
+    const over = new Set();
+    profiled.near(p, 8, (s, across, along) => {
+      if (s.data.sagAt && !over.has(s.data) && s.data.exactY(p[0], p[1]) < own - 1.5) over.add(s.data);
+    });
+    if (over.size) profiled.near(p, 8, (s, across, along) => joins(s, across, along) && over.delete(s.data));
+    return surfaceUnder(p, profiled, over);
+  };
   const drawUnderpass = (r) => {
     const { cls, width, oneway, lift } = r;
     const pts = densify(r.pts, 3);
@@ -333,6 +366,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       surfaces.push(ax, -an, r.underpass(ax, an), bx, -bn, r.underpass(bx, bn), width / 2, -lineId); // negative: covered
     }
   };
+  for (const l of network.beside) occ.addRoad(l.pts, l.width / 2); // parked cars and trees may reach over the tile's edge
   for (const l of network.beside) passages.add(l.pts, { half: l.width / 2 + 0.4, road: {} }, l.width);
   for (const r of items) if (r.underpass) passages.add(r.pts, { half: r.width / 2 + 0.4, road: r }, r.width);
   const capEnds = (r, mesh, pts, yAt, color) => {
@@ -351,7 +385,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     const pts = densify(r.pts, 6);
     const hangs = !bridge && !r.sagAt && !trenches.empty && trenches.touches(pts, width / 2);
     const mesh = hangs ? cutRoads : roads;
-    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, (p) => landingAt.get(`${p}`) ?? (rail ? null : surfaceUnder(p, profiled)), raiseOf(r), { ends: r.caps.map((c) => !c), halfW: r.fullWidth / 2 });
+    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, (p) => landingAt.get(`${p}`) ?? pinFor(r, p), raiseOf(r), { ends: r.caps.map((c) => !c), halfW: r.fullWidth / 2 });
     const yAt = bridge ? r.deck.deckAt : ground.at;
     r.yAt = yAt;
     if (ground) r.exactY = ground.exact;
@@ -359,9 +393,11 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       if (!rail) {
         // The car drives on the smoothed road surface, not the raw terrain.
         const gy = ground.y;
+        const s = r.covers ? polylineLengths(ground.pts) : null;
+        const covered = (i) => s && (s[i] < r.covers[0] - 0.1 || (r.covers[1] && s[i + 1] > r.covers[1] + 0.1));
         for (let i = 0; i < ground.pts.length - 1; i++) {
           const [a, b] = [ground.pts[i], ground.pts[i + 1]];
-          surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2, lineId);
+          surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2, covered(i) ? -lineId : lineId);
         }
       }
       // Ground lines are level across their width: where the slope falls away, a retaining wall.
@@ -409,6 +445,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
         }
       }
     }
+    if (bridge) occ.addDeck(pts, width / 2, (e, n) => yAt(e, n) - heightAt(e, n));
     // Props stay off every road/rail/path surface (bridges don't block the ground below).
     if (!bridge) occ.addRoad(pts, width / 2, foot || rail ? null : { width, bridge, road: r.road });
 
@@ -426,12 +463,24 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     }
   }
 
+  paints.sort((a, b) => PAINT.indexOf(a.kind) - PAINT.indexOf(b.kind) || b.size - a.size);
+  for (const p of paints) p.draw();
+
   if (!trenches.empty) {
-    for (const m of [areas, cutRoads, cutMarkings]) trenches.cutMesher(m);
+    for (const m of [areas, waters, cutRoads, cutMarkings]) trenches.cutMesher(m);
     if (terrain) terrain = trenches.cutTerrain(terrain);
     roads.append(cutRoads);
     markings.append(cutMarkings);
-    trenches.addWalls(roofs, heightAt, COLORS.kerb, (a, b, bottom, top) => trenchWalls.push(a[0], -a[1], b[0], -b[1], bottom, top));
+    const streetAbove = (p, floor) => {
+      let low = Infinity;
+      profiled.near(p, 8, (s, across, along) => {
+        if (s.data.foot || segDist(s, across, along) > s.data.width / 2 + 0.5) return;
+        const y = s.data.exactY(p[0], p[1]) - s.data.lift;
+        if (y > floor + 2.5) low = Math.min(low, y - 0.5);
+      });
+      return low;
+    };
+    trenches.addWalls(roofs, heightAt, COLORS.kerb, (a, b, bottom, top) => trenchWalls.push(a[0], -a[1], b[0], -b[1], bottom, top), streetAbove);
   }
 
   /** Stretches [t0, t1] of wall a-b that a passage goes through. */
@@ -792,10 +841,21 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       if (!foot || subclass === 'pedestrian') named.push({ name, width, pts });
     }
   });
-  // A pole inside a building moves to another corner of the junction, or the sign is dropped.
+  // Streets that pass over or under each other don't meet.
+  const apart = ({ e, n }) => {
+    const heights = [];
+    roadIndex.near([e, n], 3, ({ data: r, len }, across, along) => {
+      if (across < 3 && along > -1 && along < len + 1) heights.push(r.yAt(e, n));
+    });
+    return Math.max(...heights) - Math.min(...heights) > 2.5;
+  };
+  // A pole inside a building or on a road moves to another corner of the junction, or further out, or the sign is dropped.
+  const standsFree = (q) => !occ.inBuilding(q) && !occ.onCarRoad(q, 0.3);
   const signs = placeSigns(named).filter((s) => {
+    if (apart(s)) return false;
     const [u, v] = [s.pe - s.e, s.pn - s.n];
-    const spot = [[u, v], [-u, -v], [-v, u], [v, -u]].find(([du, dv]) => !occ.inBuilding([s.e + du, s.n + dv]));
+    const corners = [[u, v], [-u, -v], [-v, u], [v, -u]];
+    const spot = [1, 1.4, 1.9].flatMap((k) => corners.map((c) => [c[0] * k, c[1] * k])).find(([du, dv]) => standsFree([s.e + du, s.n + dv]));
     if (spot) [s.pe, s.pn] = [s.e + spot[0], s.n + spot[1]];
     return spot;
   });
@@ -806,18 +866,28 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
   for (const s of signs) {
     if (s.wA < 8 || s.wB < 8) continue;
     const q = [2 * s.e - s.pe, 2 * s.n - s.pn];
-    if (occ.inBuilding(q)) continue;
-    addProp('trafficLight', q, Math.atan2(s.dA[1], s.dA[0]));
-    addProp('trafficLight', [s.pe + s.dA[0] * 1.2, s.pn + s.dA[1] * 1.2], Math.atan2(s.dB[1], s.dB[0]));
+    const beside = [1.2, -1.2].map((d) => [s.pe + s.dA[0] * d, s.pn + s.dA[1] * d]).find(standsFree);
+    if (standsFree(q)) addProp('trafficLight', q, Math.atan2(s.dA[1], s.dA[0]));
+    if (beside) addProp('trafficLight', beside, Math.atan2(s.dB[1], s.dB[0]));
   }
 
   // Zebra crossings where footways cross car roads.
   const crossings = [];
+  // A footway carrying on from the end of a street doesn't cross it.
+  const roadEnds = ({ foot, info }) => {
+    const { pts } = info.road;
+    return [[pts[0], pts[1]], [pts.at(-1), pts.at(-2)]].some(([p, q]) => {
+      if (Math.hypot(p[0] - foot[0], p[1] - foot[1]) > 3) return false;
+      const len = Math.hypot(p[0] - q[0], p[1] - q[1]) || 1;
+      return !occ.onCarRoad([p[0] + ((p[0] - q[0]) / len) * 3, p[1] + ((p[1] - q[1]) / len) * 3]);
+    });
+  };
   for (const fw of footways) {
     for (let i = 0; i < fw.length - 1 && crossings.length < MAX_CROSSINGS; i++) {
       const mid = [(fw[i][0] + fw[i + 1][0]) / 2, (fw[i][1] + fw[i + 1][1]) / 2];
       const road = occ.nearestRoad(mid, 12);
       if (!road?.info?.road || road.info.bridge || road.dist > road.halfW) continue; // footway segment must lie on a car road
+      if (roadEnds(road)) continue;
       if (crossings.some((c) => Math.hypot(c[0] - road.foot[0], c[1] - road.foot[1]) < 10)) continue;
       crossings.push(road.foot);
       occ.addPoint(road.foot, road.info.width / 2 + 1.5); // keeps parking bays off the crossing
@@ -876,8 +946,14 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       roads: roads.finish(),
       markings: markings.finish(),
       areas: areas.finish(),
+      waters: waters.finish(),
     };
-    const collisionArr = new Float32Array(clearRoads(collision, surfaces).concat(clearRoads(trenchWalls, surfaces, 1.7)));
+    // Buildings on the tile's edge may stand on streets of the next one.
+    const nearby = network.beside.flatMap(({ pts, width }) => pts.slice(1).flatMap((b, i) => {
+      const a = pts[i];
+      return [a[0], -a[1], heightAt(a[0], a[1]), b[0], -b[1], heightAt(b[0], b[1]), width / 2, 0];
+    }));
+    const collisionArr = new Float32Array(clearRoads(collision, surfaces.concat(nearby)).concat(clearRoads(trenchWalls, surfaces, 1.7)));
     const bridgeArr = new Float32Array(bridges);
     const surfaceArr = new Float32Array(surfaces);
     const nameSegArr = new Float32Array(nameSegs);
@@ -953,6 +1029,57 @@ function isPassage(t, ground) {
     return crossed(p, [(b[0] - a[0]) / len, (b[1] - a[1]) / len], 1) !== null;
   });
   return !t.layered && !t.crossed && t.length <= PASSAGE_MAX;
+}
+
+const COVER_MAX = 16; // meters
+const COVER_DEPTH = 3.9; // meters below ground from which a road can be covered
+
+/**
+ * Streets often cross a tunnel right at its mouth, and their edge would hang over the ramp: the tunnel
+ * then starts a bit further out. Sets item.covers = [covered up to, covered from (0 = not)] in meters
+ * along the ramps, and returns the portals ("e,n") that end up inside.
+ */
+function coverCrossings(items, portals, crossing) {
+  const inner = new Set();
+  const ramps = new Map(); // portal -> ramps leading there
+  for (const r of items) {
+    if (!r.sagAt || r.bridge) continue;
+    [r.pts[0], r.pts[r.pts.length - 1]].forEach((p, end) => {
+      if (portals.has(`${p}`)) (ramps.get(`${p}`) ?? ramps.set(`${p}`, []).get(`${p}`)).push({ r, end });
+    });
+  }
+  for (const [portal, list] of ramps) {
+    if (list.length > 1) continue;
+    const [{ r, end }] = list;
+    const L = polylineLengths(r.pts).at(-1);
+    let cover = 0;
+    for (let s = 0; s <= Math.min(COVER_MAX, L / 2 - 1); s += 1) {
+      const p = cutLine(r.pts, end ? L - s : s, Infinity)[0];
+      if (r.sagAt(...p) < COVER_DEPTH) break;
+      crossing.near(p, 8, (seg, across, along) => {
+        if (segDist(seg, across, along) < seg.data.width / 2 + 0.6) cover = s + 1;
+      });
+    }
+    if (!cover) continue;
+    r.covers ??= [0, 0];
+    r.covers[end] = end ? L - cover : cover;
+    inner.add(portal);
+  }
+  return inner;
+}
+
+/** The part of a polyline between two distances from its start. */
+function cutLine(pts, from, to) {
+  const s = polylineLengths(pts);
+  const out = [];
+  for (let i = 1; i < pts.length; i++) {
+    const len = s[i] - s[i - 1];
+    if (len < 1e-9 || s[i] < from || s[i - 1] > to) continue;
+    const at = (d) => [0, 1].map((k) => pts[i - 1][k] + ((pts[i][k] - pts[i - 1][k]) * (d - s[i - 1])) / len);
+    if (!out.length) out.push(s[i - 1] >= from ? pts[i - 1] : at(from));
+    out.push(s[i] <= to ? pts[i] : at(to));
+  }
+  return out;
 }
 
 /**

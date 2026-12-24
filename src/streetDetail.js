@@ -411,6 +411,7 @@ export class Occupancy {
     this.roads = new Map();
     this.buildings = new Map();
     this.points = new Map();
+    this.decks = new Map();
   }
 
   #cells(x0, y0, x1, y1, fn) {
@@ -433,6 +434,28 @@ export class Occupancy {
       const seg = { a, b, halfW, info };
       this.#cells(Math.min(a[0], b[0]) - halfW, Math.min(a[1], b[1]) - halfW, Math.max(a[0], b[0]) + halfW, Math.max(a[1], b[1]) + halfW, (k) => this.#push(this.roads, k, seg));
     }
+  }
+
+  /** A bridge deck, clear(e, n) meters above the ground. */
+  addDeck(pts, halfW, clear) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [a, b] = [pts[i], pts[i + 1]];
+      this.#cells(Math.min(a[0], b[0]) - halfW, Math.min(a[1], b[1]) - halfW, Math.max(a[0], b[0]) + halfW, Math.max(a[1], b[1]) + halfW, (k) => this.#push(this.decks, k, { a, b, halfW, clear }));
+    }
+  }
+
+  /** Is there a bridge less than `height` meters above the ground within `margin` of p? */
+  belowDeck(p, height, margin = 1) {
+    let hit = false;
+    this.#cells(p[0] - margin, p[1] - margin, p[0] + margin, p[1] + margin, (k) => {
+      hit ||= (this.decks.get(k) ?? []).some(({ a, b, halfW, clear }) => {
+        const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+        const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+        const q = [a[0] + dx * t, a[1] + dy * t];
+        return Math.hypot(p[0] - q[0], p[1] - q[1]) < halfW + margin && clear(...q) < height;
+      });
+    });
+    return hit;
   }
 
   addBuilding(ring) {
@@ -560,6 +583,8 @@ export class Occupancy {
 
 // --- Lamps and trees -------------------------------------------------------------------------
 
+const LAMP_H = 9; // meters below a bridge deck that lamps and trees need
+const TREE_H = 11;
 const LAMP_ROADS = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway']);
 const AVENUE_ROADS = new Set(['trunk', 'primary', 'secondary', 'tertiary']);
 
@@ -577,7 +602,7 @@ export function placeLamps(roads, occ, addProp, budget) {
       const at = (off) => [p[0] + left[0] * off * side, p[1] + left[1] * off * side];
       let q = at(r.width / 2 + 0.7);
       if (!occ.free(q, 2)) q = at(r.width / 2 + 2.9); // behind a parking lane
-      if (occ.free(q, 2)) {
+      if (occ.free(q, 2) && !occ.belowDeck(q, LAMP_H)) {
         // Lamp arm (local +X) points back over the road.
         addProp('lamp', q, Math.atan2(-left[1] * side, -left[0] * side));
         occ.addPoint(q, 0.5);
@@ -600,7 +625,7 @@ export function placeAvenueTrees(roads, occ, addProp, budget) {
         const at = (off) => [p[0] - d[1] * off * side, p[1] + d[0] * off * side];
         let q = at(r.width / 2 + 2.2);
         if (!occ.free(q, 1.5)) q = at(r.width / 2 + 4.4); // behind a parking lane
-        if (occ.free(q, 1.5)) {
+        if (occ.free(q, 1.5) && !occ.belowDeck(q, TREE_H, 2.5)) {
           addProp('tree', q, hash01(q[0] * 3.1 + q[1]) * 6.28, 0.85 + hash01(q[0] + q[1] * 1.7) * 0.4);
           occ.addPoint(q, 1);
           count++;
@@ -626,7 +651,7 @@ export function placeAreaTrees(poly, kind, occ, addProp, budget) {
       if (kind === 'park' && h < 0.35) continue; // leave open lawns
       const q = [x + (hash01(x + y * 7.1) - 0.5) * spacing * 0.8, y + (hash01(x * 5.3 - y) - 0.5) * spacing * 0.8];
       if (!pointInRing(q, poly.outer) || poly.holes.some((hole) => pointInRing(q, hole))) continue;
-      if (!occ.free(q, 1.5)) continue;
+      if (!occ.free(q, 1.5) || occ.belowDeck(q, TREE_H, 2.5)) continue;
       const conifer = kind === 'wood' && h > 0.6;
       addProp(conifer ? 'conifer' : 'tree', q, h * 6.28, 0.8 + hash01(q[0] - q[1]) * 0.6);
       occ.addPoint(q, 1);
@@ -747,20 +772,36 @@ export function placeKerbParking(roads, occ, surface, markings, roadColor, addCa
     if (!KERB_ROADS.has(r.cls) || r.bridge || r.width < 6 || hash01(r.seed + 23) > 0.75) continue;
     for (const side of [1, -1]) {
       if (r.cls === 'tertiary' && side === -1 && hash01(r.seed + 5) < 0.5) continue; // often one side only
+      // Bays that fit, grouped into rows; a single one between two gaps is left out.
+      const rows = [];
+      let row = null;
       walkAlong(r.pts, BAY_L, 4 + hash01(r.seed + side) * 3, (p, d) => {
-        if (cars >= budget * 1.7) return;
+        const bay = fitBay(p, d);
+        if (!bay) row = null;
+        else if (row) row.push(bay);
+        else rows.push((row = [bay]));
+      });
+      for (const bays of rows) if (bays.length > 1) for (const bay of bays) drawBay(bay);
+
+      function fitBay(p, d) {
         const out = [-d[1] * side, d[0] * side];
         const at = (u, v) => [p[0] + d[0] * u + out[0] * v, p[1] + d[1] * u + out[1] * v];
         const inner = r.width / 2;
         const c = at(0, inner + BAY_W / 2);
         // The whole bay (corners + centre) must be clear of buildings and other roads.
         const probes = [c, at(-BAY_L / 2, inner + BAY_W), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + 0.3), at(BAY_L / 2, inner + 0.3)];
-        if (probes.some((q) => occ.inBuilding(q)) || probes.slice(1).some((q) => occ.onRoad(q, 0.2, r))) return;
+        if (probes.some((q) => occ.inBuilding(q)) || probes.slice(1).some((q) => occ.onRoad(q, 0.2, r))) return null;
         // Uphill side of a road cut into a slope: the ground rises over the bay (no room to park).
-        if (probes.slice(1, 3).some((q) => heightAt(q[0], q[1]) > r.yAt(q[0], q[1]) + 0.05)) return;
+        if (probes.slice(1, 3).some((q) => heightAt(q[0], q[1]) > r.yAt(q[0], q[1]) + 0.05)) return null;
         const dir = side > 0 ? d : [-d[0], -d[1]]; // parked with the traffic on that side
-        if (occ.nearPoint(c, BAY_L / 2) || !occ.carFits(c, dir)) return;
-        if (!occ.nearBuilding(at(0, inner + BAY_W + 2), KERB_BUILT_UP)) return; // only in built-up streets, not country roads
+        if (occ.belowDeck(c, Infinity, BAY_L)) return null;
+        if (occ.nearPoint(c, BAY_L / 2) || !occ.carFits(c, dir)) return null;
+        if (!occ.nearBuilding(at(0, inner + BAY_W + 2), KERB_BUILT_UP)) return null; // only in built-up streets, not country roads
+        return { at, inner, c, dir };
+      }
+
+      function drawBay({ at, inner, c, dir }) {
+        if (cars >= budget * 1.7 || !occ.carFits(c, dir)) return;
         const quad = [at(-BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner - 0.05), at(BAY_L / 2, inner + BAY_W), at(-BAY_L / 2, inner + BAY_W)];
         // The bay continues the street's level cross-section.
         const markY = (e, n) => r.yAt(e, n) + 0.03;
@@ -773,7 +814,7 @@ export function placeKerbParking(roads, occ, surface, markings, roadColor, addCa
           addCar(c, dir, r.yAt);
           cars++;
         }
-      });
+      }
     }
   }
   return cars;

@@ -18,6 +18,8 @@ const WORKERS = Math.min(4, Math.max(2, (navigator.hardwareConcurrency ?? 4) >> 
 const START_DIST = 150; // tiles within this many meters of the origin are needed before driving off
 
 const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
+const ORDER = { ground: -4, terrain: -3, areas: -2, waters: -1 }; // of drawing; everything else after them
+const JOINT = 1; // meters by which two lines may differ in height near their common end
 const TRENCH = 1; // meters below the terrain from which a road lies in a trench
 
 export class World {
@@ -50,6 +52,7 @@ export class World {
       new THREE.MeshStandardMaterial({ color: '#9a9a8a', roughness: 1 }),
     );
     this.ground.receiveShadow = true;
+    this.ground.renderOrder = ORDER.ground;
     scene.add(this.ground);
   }
 
@@ -155,10 +158,11 @@ export class World {
       geo.computeBoundingSphere();
       const mesh = new THREE.Mesh(geo, this.materials.terrain);
       mesh.receiveShadow = true;
+      mesh.renderOrder = ORDER.terrain;
       group.add(mesh);
     }
     const layers = [
-      ['areas', false], ['roads', false], ['markings', false], ['roofs', true],
+      ['areas', false], ['waters', false], ['roads', false], ['markings', false], ['roofs', true],
       ['walls', true], ['shopWalls', true], ['glassWalls', true], ['industrialWalls', true],
     ];
     for (const [name, cast] of layers) {
@@ -173,6 +177,7 @@ export class World {
       const mesh = new THREE.Mesh(geo, this.materials[name]);
       mesh.receiveShadow = true;
       mesh.castShadow = cast;
+      mesh.renderOrder = ORDER[name] ?? 0;
       group.add(mesh);
     }
     const signs = buildSignMeshes(r.signs, heightAt);
@@ -266,9 +271,10 @@ export class World {
   groundAt(x, z, currentY = Infinity) {
     const terrain = this.heightAt(x, z);
     let road = -Infinity;
+    let past = -Infinity; // the same for lines that end before this spot: the one going on from there counts
     let roof = false; // on the ground above a tunnel
     let edge = -Infinity; // beside or past the end of a road in a trench: only counts off every road
-    this.#decksAt('surfaceGrid', x, z, (deck, d, halfW, id) => {
+    this.#decksAt('surfaceGrid', x, z, (deck, d, halfW, id, beyond) => {
       if (d > halfW + EDGE_BLEND) return;
       if (id < 0 && currentY > terrain - 2) {
         roof = true;
@@ -278,11 +284,15 @@ export class World {
       const y = deck + (terrain - deck) * t;
       if (y > currentY + 1.2) return;
       if (t > 0 && terrain - deck > TRENCH) edge = Math.max(edge, y);
+      else if (beyond || t > 0) past = Math.max(past, y);
       else road = Math.max(road, y);
     });
-    this.#decksAt('bridgeGrid', x, z, (deck, d, halfW) => {
-      if (d <= halfW && deck <= currentY + 1.2) road = Math.max(road, deck); // may lie in a cutting
+    this.#decksAt('bridgeGrid', x, z, (deck, d, halfW, id, beyond) => {
+      if (d > halfW || deck > currentY + 1.2) return; // may lie in a cutting
+      if (beyond) past = Math.max(past, deck);
+      else road = Math.max(road, deck);
     });
+    if (road === -Infinity || past > road + JOINT) road = Math.max(road, past);
     if (road === -Infinity) road = edge;
     if (roof && road < terrain - TRENCH) return terrain; // not down the ramp in front of its mouth
     return road > -Infinity ? road : terrain;
@@ -298,7 +308,8 @@ export class World {
   }
 
   /**
-   * Every deck line (bridge or road) near x/z: fn(height there, distance, halfWidth). Each line
+   * Every deck line (bridge or road) near x/z: fn(height there, distance, halfWidth, id,
+   * is it past the end of its nearest segment?). Each line
    * reports only its nearest segment: a neighbouring segment's clamped end must not count, or the
    * next vertex's height would apply up to halfW before it (a step at every vertex on a slope).
    */
@@ -310,12 +321,13 @@ export class World {
         const dx = seg.bx - seg.ax;
         const dz = seg.bz - seg.az;
         const len2 = dx * dx + dz * dz;
-        const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - seg.ax) * dx + (z - seg.az) * dz) / len2)) : 0;
+        const along = len2 > 0 ? ((x - seg.ax) * dx + (z - seg.az) * dz) / len2 : 0;
+        const t = Math.max(0, Math.min(1, along));
         const d = Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t));
         const prev = near.get(id);
-        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW, id]);
+        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW, id, along !== t]);
       });
-      for (const [d, y, halfW, id] of near.values()) fn(y, d, halfW, id);
+      for (const [d, y, halfW, id, beyond] of near.values()) fn(y, d, halfW, id, beyond);
     }
   }
 
@@ -373,7 +385,9 @@ function makeMaterials() {
     });
   return {
     terrain: new THREE.MeshStandardMaterial({ color: '#9a9a8a', roughness: 1, side: THREE.DoubleSide }),
-    areas: flat(-1),
+    // Overlapping areas are painted in order, straight onto the terrain (drawn before them).
+    areas: Object.assign(flat(-4), { depthWrite: false }),
+    waters: flat(-1),
     roads: flat(-2),
     markings: flat(-3),
     ...makeFacadeMaterials(),

@@ -18,6 +18,10 @@ export const CASES = [
     { line: [-90, -26, 29, 8], y: 161.1 },
     { line: [-10, 40, -10, -30], y: 165.6 }, // and across the ground above it
   ] },
+  { name: 'rastignano', at: [44.4463635, 11.3582182], drives: [
+    { line: [9, -13, 16.5, 36], y: 102.7 }, // Via Andrea Costa, a "tunnel" below nothing but a bridge
+    { line: [22, 35.5, -55, 81.7], y: 106.3 }, // SP65VAR, over it
+  ] },
   { name: 'lyon', at: [45.764, 4.8357], drives: [
     { line: [-706, -1037, -608, -1026], low: true, y: 187.6 }, // Tunnel de la Croix-Rousse, 65 m below the hill
     { line: [-192, -983, -80, -972], low: true, y: 190.9 }, // across a tile edge underground

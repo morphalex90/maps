@@ -88,3 +88,28 @@ export function clipLine(line, E) {
 export function lerp(a, b, t) {
   return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
 }
+
+/**
+ * A line that ends on its own course (a cul-de-sac's loop) is cut there, so the two parts meet at a
+ * vertex. Returns its parts.
+ */
+export function splitSelf(line, tolerance) {
+  const last = line.length - 1;
+  for (const [end, from, to] of [[line[0], 2, last], [line[last], 1, last - 2]]) {
+    for (let i = from; i <= to; i++) {
+      const [a, b] = [line[i - 1], line[i]];
+      const [dx, dy] = [b.x - a.x, b.y - a.y];
+      const len = Math.hypot(dx, dy);
+      const along = ((end.x - a.x) * dx + (end.y - a.y) * dy) / (len || 1);
+      const across = Math.abs((end.x - a.x) * dy - (end.y - a.y) * dx) / (len || 1);
+      if (across > tolerance || along < 0 || along > len) continue;
+      // At one of its vertices, or in between.
+      const near = along < tolerance ? i - 1 : along > len - tolerance ? i : null;
+      const before = line.slice(0, near ?? i);
+      const after = line.slice(near === null ? i : near + 1);
+      if ((end === line[0] ? before : after).length < 2) continue; // just the next corner
+      return [[...before, end], [end, ...after]].filter((p) => p.length > 1);
+    }
+  }
+  return [line];
+}

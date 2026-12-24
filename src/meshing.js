@@ -92,46 +92,56 @@ export function fillPolygon(m, { outer, holes }, y, color, maxEdge = 0) {
   }
 }
 
-const d2 = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
-
 const MIN_EDGE = 2;
 const MAX_BEND = 0.04;
+const middle = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
 
-/** Does the surface stray from the flat triangle by more than MAX_BEND (at edge midpoints or centre)? */
-function bends(a, b, c, yAt) {
-  const [ya, yb, yc] = [yAt(a[0], a[1]), yAt(b[0], b[1]), yAt(c[0], c[1])];
-  const off = (e, n, y) => Math.abs(yAt(e, n) - y) > MAX_BEND;
-  return (
-    off((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (ya + yb) / 2) ||
-    off((b[0] + c[0]) / 2, (b[1] + c[1]) / 2, (yb + yc) / 2) ||
-    off((c[0] + a[0]) / 2, (c[1] + a[1]) / 2, (yc + ya) / 2) ||
-    off((a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (ya + yb + yc) / 3)
-  );
+/** Is an edge too long, or does the ground bend away from it? Triangles on both sides find the same. */
+function splits(a, b, yAt, maxEdge) {
+  const len2 = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+  if (len2 > maxEdge * maxEdge) return true;
+  if (len2 <= MIN_EDGE * MIN_EDGE) return false;
+  const m = middle(a, b);
+  return Math.abs(yAt(m[0], m[1]) - (yAt(a[0], a[1]) + yAt(b[0], b[1])) / 2) > MAX_BEND;
 }
 
-/** Emits a CCW triangle, recursively halving its longest edge while longer than maxEdge. */
+/**
+ * Emits a CCW triangle, halving its edges until none is longer than maxEdge and all follow the surface.
+ * Each edge decides on its own whether it is split, so neighbouring triangles share all their vertices
+ * and no cracks open between them.
+ */
 function emitTriangle(m, a, b, c, yAt, color, maxEdge, depth) {
   if (maxEdge > 0 && depth < 12) {
-    const ab = d2(a, b);
-    const bc = d2(b, c);
-    const ca = d2(c, a);
-    const longest = Math.max(ab, bc, ca);
-    // Also split shorter edges where the ground bends below them, or it would poke through.
-    if (longest > maxEdge * maxEdge || (longest > MIN_EDGE * MIN_EDGE && bends(a, b, c, yAt))) {
-      // Split the longest edge at its midpoint; both halves keep CCW order.
-      if (longest === ab) {
-        const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-        emitTriangle(m, a, mid, c, yAt, color, maxEdge, depth + 1);
-        emitTriangle(m, mid, b, c, yAt, color, maxEdge, depth + 1);
-      } else if (longest === bc) {
-        const mid = [(b[0] + c[0]) / 2, (b[1] + c[1]) / 2];
-        emitTriangle(m, a, b, mid, yAt, color, maxEdge, depth + 1);
-        emitTriangle(m, a, mid, c, yAt, color, maxEdge, depth + 1);
-      } else {
-        const mid = [(c[0] + a[0]) / 2, (c[1] + a[1]) / 2];
-        emitTriangle(m, a, b, mid, yAt, color, maxEdge, depth + 1);
-        emitTriangle(m, mid, b, c, yAt, color, maxEdge, depth + 1);
+    const next = (p, q, r) => emitTriangle(m, p, q, r, yAt, color, maxEdge, depth + 1);
+    const cut = [splits(a, b, yAt, maxEdge), splits(b, c, yAt, maxEdge), splits(c, a, yAt, maxEdge)];
+    const count = cut[0] + cut[1] + cut[2];
+    if (count) {
+      // Turn the triangle so that a-b is split, and with two split edges c-a is the whole one.
+      const turn = count === 2 ? (cut.indexOf(false) + 1) % 3 : cut.indexOf(true);
+      [a, b, c] = [[a, b, c], [b, c, a], [c, a, b]][turn];
+      const ab = middle(a, b);
+      if (count === 1) {
+        next(a, ab, c);
+        next(ab, b, c);
+        return;
       }
+      const bc = middle(b, c);
+      next(ab, b, bc);
+      if (count === 2) {
+        next(a, ab, bc);
+        next(a, bc, c);
+        return;
+      }
+      const ca = middle(c, a);
+      next(a, ab, ca);
+      next(ca, bc, c);
+      next(ab, bc, ca);
+      return;
+    }
+    const mid = [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3];
+    const flat = (yAt(a[0], a[1]) + yAt(b[0], b[1]) + yAt(c[0], c[1])) / 3;
+    if (Math.abs(yAt(mid[0], mid[1]) - flat) > MAX_BEND) {
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) for (const v of [p, q, mid]) m.vert(v[0], yAt(v[0], v[1]), v[1], v[0] / 8, v[1] / 8, color);
       return;
     }
   }

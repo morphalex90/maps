@@ -48,7 +48,7 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 
 ## Tests
 
-`npm test` loads real places in headless Chromium, counts defects (blocked roads, height steps, tile seams, steep
+`npm test` loads real places in headless Chromium, counts defects (blocked roads, height steps, tile seams, low bridges, steep
 decks, broken tunnels) against `test/limits.json` and drives a few roads. It needs network access and a browser:
 `npx playwright-core install chromium`, or set `CHROME_PATH`. See `test/run.js` for options.
 

@@ -1,12 +1,14 @@
 // Bridges across a tile edge: both tiles solve the pair of tiles they share it with, from the same
 // input in the same order, so they arrive at the same deck height there.
 import { neighbourTile, tileLines } from './neighbours.js';
-import { crossingLevels, joinLooseEnds, solveBridges } from './roadNetwork.js';
+import { crossingLevels, joinCrossings, joinLooseEnds, solveBridges } from './roadNetwork.js';
+import { densify } from './meshing.js';
 import { pairHeights } from './terrain.js';
 import { tileBounds, tileToLonLat } from './tilemath.js';
 
 export const SNAP = 4; // tile units within which the two halves of a line are the same one
 const BESIDE = 200; // tile units from the edge within which buildings of this tile may stand on a neighbour's street
+const AROUND = 80; // meters around tunnels and bridges in which streets may leave the ground
 const EPS = 1e-6;
 
 /**
@@ -82,13 +84,13 @@ function solvePair(tiles, beside, heightAt, project, z) {
   for (const l of bridges) for (const k of l.keys) (byKey.get(k) ?? byKey.set(k, []).get(k)).push(l);
   const linked = new Set(seam.flatMap(({ a, b }) => [a.l, b.l]));
   for (const l of linked) for (const k of l.keys) for (const o of byKey.get(k)) linked.add(o); // grows while walked
-  const inland = ([e, n]) => tiles.some(({ bounds: q }) => Math.min(e - q.minE, q.maxE - e, n - q.minN, q.maxN - n) > 50);
+  const inland = ([e, n]) => Math.max(...tiles.map(({ bounds: q }) => Math.min(e - q.minE, q.maxE - e, n - q.minN, q.maxN - n)));
   solveBridges(bridges.filter((l) => linked.has(l)), groundKeys, heightAt, crossingLevels(ground, bridges), inland);
   return seam.map(({ a, b }) => ({ kind: a.l.kind, tA: a.t, tB: b.t, y: a.l.deckAt(...a.l.pts[a.end ? a.l.pts.length - 1 : 0]) }));
 }
 
 /**
- * The car roads around a tile as one network with its own: own = { ground, tunnels }, lines { pts, keys,
+ * The car roads around a tile as one network with its own: own = { ground, tunnels, bridges }, lines { pts, keys,
  * raw (tile units), rail } cut at the tile's edges. Lines of the four tiles beside it are added in the
  * same units and share a vertex with the own line they continue.
  * Returns { ground, tunnels, level: vertex ids where bridges start, edge: ids on a tile edge, beside:
@@ -138,7 +140,23 @@ export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage)
       else net.tunnels.push(Object.assign(l, { tunnel: true, cls, layer, layered: layer < 0 }));
     }
   });
-  joinLooseEnds(net.ground.filter((l) => !l.rail));
+  // Junctions matter where streets leave the ground's level: around tunnels and bridges.
+  const around = new Set();
+  const cells = ({ pts }, fn) => {
+    for (const [e, n] of densify(pts, AROUND / 2)) fn(Math.floor(e / AROUND), Math.floor(n / AROUND));
+  };
+  for (const l of [...net.tunnels, ...own.bridges]) {
+    cells(l, (i, j) => {
+      for (const u of [-1, 0, 1]) for (const v of [-1, 0, 1]) around.add(`${i + u},${j + v}`);
+    });
+  }
+  const streets = net.ground.filter((l) => {
+    let near = false;
+    if (!l.rail) cells(l, (i, j) => (near ||= around.has(`${i},${j}`)));
+    return near;
+  });
+  joinLooseEnds(streets, net.edge, true);
+  joinCrossings(streets);
   // Both halves of a tunnel are the same kind of tunnel.
   for (const t of net.tunnels) t.passage = isPassage(t, net.ground);
   for (const t of net.tunnels) for (const o of t.halves ?? []) t.passage = o.passage = t.passage && o.passage;

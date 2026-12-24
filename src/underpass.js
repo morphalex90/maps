@@ -363,9 +363,11 @@ export class Trenches {
 
   /**
    * Retaining walls with a parapet along the trenches, and the walls, ceilings and mouths of the
-   * tunnels, for a mesh drawn from both sides. block(a, b, bottom, top) registers a wall for the car.
+   * tunnels, for a mesh drawn from both sides. block(a, b, bottom, top) registers a wall for the car;
+   * roofAt(p, floor) = height a tunnel has to stay below because of the streets above it.
    */
-  addWalls(m, heightAt, color, block) {
+  addWalls(m, heightAt, color, block, roofAt) {
+    const ceiling = (p, y) => Math.min(y + CLEARANCE, roofAt(p, y));
     const quad = (a, b, a0, b0, a1, b1) => {
       const q = [[a, a0], [b, b0], [b, b1], [a, a0], [b, b1], [a, a1]];
       for (const [p, y] of q) m.vert(p[0], y, p[1], 0, 0, color);
@@ -380,15 +382,15 @@ export class Trenches {
           const [ya, yb] = [yAt(...pts[i]), yAt(...pts[i + 1])];
           const [ga, gb] = [heightAt(...a), heightAt(...b)];
           const rail = !covered && Math.max(ga - ya, gb - yb) > 0.8 ? PARAPET : 0.03;
-          const [ta, tb] = covered ? [ya + CLEARANCE, yb + CLEARANCE] : [Math.max(ga, ya) + rail, Math.max(gb, yb) + rail];
+          const [ta, tb] = covered ? [ceiling(a, ya), ceiling(b, yb)] : [Math.min(Math.max(ga, ya) + rail, roofAt(a, ya)), Math.min(Math.max(gb, yb) + rail, roofAt(b, yb))]; // no parapet across a street
           quad(a, b, Math.min(ya, ga) - 0.3, Math.min(yb, gb) - 0.3, ta, tb);
-          if (covered || rail === PARAPET) block(a, b, Math.min(ya, yb) - 0.5, Math.max(ta, tb));
+          if (covered || rail === PARAPET) block(a, b, Math.min(ya, yb) - 0.5, covered ? Math.min(ta, tb) : Math.max(ta, tb));
         }
       }
       if (!covered) continue;
       for (let i = 0; i < pts.length - 1; i++) {
-        const [ya, yb] = [yAt(...pts[i]) + CLEARANCE, yAt(...pts[i + 1]) + CLEARANCE];
-        for (const [p, y] of [[L[i], ya], [R[i + 1], yb], [R[i], ya], [L[i], ya], [L[i + 1], yb], [R[i + 1], yb]]) m.vert(p[0], y, p[1], 0, 0, color);
+        const [ya, yb] = [yAt(...pts[i]), yAt(...pts[i + 1])];
+        for (const [p, y] of [[L[i], ya], [R[i + 1], yb], [R[i], ya], [L[i], ya], [L[i + 1], yb], [R[i + 1], yb]]) m.vert(p[0], ceiling(p, y), p[1], 0, 0, color);
       }
       for (const i of road.closed) {
         const y = yAt(...pts[i]);
@@ -396,8 +398,10 @@ export class Trenches {
         block(L[i], R[i], y - 0.5, y + CLEARANCE);
       }
       for (const i of road.mouths) {
-        const y = yAt(...pts[i]) + CLEARANCE;
-        const [ta, tb] = [heightAt(...L[i]) + PARAPET, heightAt(...R[i]) + PARAPET];
+        const floor = yAt(...pts[i]);
+        const y = floor + CLEARANCE;
+        const [ta, tb] = [L[i], R[i]].map((p) => Math.min(heightAt(...p) + PARAPET, roofAt(p, floor)));
+        if (Math.max(ta, tb) <= y) continue;
         quad(L[i], R[i], y, y, ta, tb);
         block(L[i], R[i], y, Math.max(ta, tb));
       }
