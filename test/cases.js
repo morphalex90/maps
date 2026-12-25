@@ -11,6 +11,12 @@ export const CASES = [
     { line: [1279.9, -1356.4, 1284.9, -1378], low: true },
   ] },
   { name: 'bologna', at: [44.4949, 11.3426] },
+  { name: 'bologna-nord', at: [44.5205, 11.289], drives: [
+    { line: [377, 286, 358, 350], low: true }, // Via del Triumvirato, under eight railway bridges at a tile edge
+  ] },
+  { name: 'bologna-gobetti', at: [44.51434, 11.33806], drives: [
+    { line: [70, 61, 11, 7], y: 39.4 }, // Via Gobetti, on the ground above the tunnel of the same course
+  ] },
   { name: 'paris', at: [48.8606, 2.3376] },
   { name: 'venice', at: [45.4375, 12.3358] },
   { name: 'pianoro', at: [44.3779344, 11.3402009], drives: [

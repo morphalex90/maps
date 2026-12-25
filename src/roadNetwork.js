@@ -401,11 +401,12 @@ function fillSags(edges) {
  * crossed = see crossingLevels.
  * inland(p) = meters to the edge of the tile(s): embankments have to end before it, as the neighbour doesn't know.
  * raisedAt = how far streets are built up already, see raisedStreets.
+ * builtUp(p) = meters a landing is built up at least.
  * Sets line.deckAt(e, n), and line.sagAt(e, n) = meters it lies below ground where it's in a cutting
  * (else null). Returns a Map from vertex id to { at: "e,n", y, raise } for every landing:
  * the ground height decks meet there and how far that is above the terrain.
  */
-export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raisedAt = () => null) {
+export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raisedAt = () => null, builtUp = () => 0) {
   joinLooseEnds(lines, groundKeys);
   // Not roads with roads: motorway ramps on the same layer often pass over each other all the same.
   joinCrossings(lines, (a, b) => (a.layer ?? 1) !== (b.layer ?? 1) || (a.kind === 'rail') !== (b.kind === 'rail') || (a.kind === 'road' && b.kind === 'road'));
@@ -466,6 +467,7 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raise
       }
     }
   };
+  for (const v of nodes.values()) if (v.dist === 0) v.raise = builtUp(v.p) ?? 0;
   climbFromLandings();
   // Footbridges get stairs as steep as it takes to clear the streets they cross.
   for (const e of edges) {
@@ -481,7 +483,7 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raise
   }
   climbFromLandings();
   // Short overpasses can't climb high enough on their own: build up the ground they start from.
-  const raises = new Map();
+  const raises = new Map([...nodes.values()].filter((v) => v.raise).map((v) => [v, v.raise]));
   const maxRaise = (v) => Math.min(MAX_RAISE, (inland(v.p) - 7) * APPROACH);
   for (const e of edges) {
     if (e.kind === 'foot') continue;
@@ -497,7 +499,7 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raise
         const short = need + (up?.(v.from.p) ?? 0) - (v.cap + d * e.grade);
         if (short <= 0) continue;
         const most = maxRaise(v.from);
-        if (most > 0) raises.set(v.from, Math.min(most, Math.max(short, raises.get(v.from) ?? 0)));
+        if (most > 0) raises.set(v.from, Math.max(raises.get(v.from) ?? 0, Math.min(most, v.from.raise + short)));
       }
     }
   }
@@ -593,11 +595,13 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raise
 
 /**
  * Embankments: how far the vertices of the ground roads around raised landings are lifted, falling
- * off along the roads. lines: [{ pts, keys }]. Returns a Map from vertex id to [meters, grade].
+ * off along the roads. lines: [{ pts, keys }]; raisedTo(p) = meters a vertex is lifted by at least.
+ * Returns a Map from vertex id to [meters, grade].
  */
-export function spreadRaises(landings, lines) {
+export function spreadRaises(landings, lines, raisedTo = null) {
   const raise = new Map();
-  for (const [k, { raise: r }] of landings) if (r > 0.05) raise.set(k, r);
+  if (raisedTo) for (const l of lines) l.keys.forEach((k, i) => raisedTo(l.pts[i]) > (raise.get(k) ?? 0) && raise.set(k, raisedTo(l.pts[i])));
+  for (const [k, { raise: r }] of landings) if (r > Math.max(0.05, raise.get(k) ?? 0)) raise.set(k, r);
   return raise.size ? spreadAlong(raise, linksOf(lines), APPROACH) : raise;
 }
 

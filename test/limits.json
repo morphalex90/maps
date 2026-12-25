@@ -7,7 +7,7 @@
     "tunnels": 1,
     "steepDecks": 0,
     "lowBridges": 1,
-    "houseOnStreet": 192
+    "houseOnStreet": 190
   },
   "nyc": {
     "blocked": 0,
@@ -16,7 +16,7 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 0,
-    "lowBridges": 1,
+    "lowBridges": 0,
     "houseOnStreet": 15
   },
   "la": {
@@ -25,19 +25,19 @@
     "bridgeSteps": 0,
     "seams": 0,
     "tunnels": 0,
-    "steepDecks": 30,
-    "lowBridges": 3,
+    "steepDecks": 22,
+    "lowBridges": 2,
     "houseOnStreet": 3
   },
   "tokyo": {
-    "blocked": 2,
+    "blocked": 1,
     "groundSteps": 2,
     "bridgeSteps": 0,
     "seams": 1,
     "tunnels": 0,
-    "steepDecks": 9,
-    "lowBridges": 5,
-    "houseOnStreet": 254
+    "steepDecks": 8,
+    "lowBridges": 7,
+    "houseOnStreet": 256
   },
   "milan": {
     "blocked": 0,
@@ -46,11 +46,11 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 0,
-    "lowBridges": 2,
-    "houseOnStreet": 46
+    "lowBridges": 1,
+    "houseOnStreet": 32
   },
   "bologna": {
-    "blocked": 1,
+    "blocked": 0,
     "groundSteps": 0,
     "bridgeSteps": 0,
     "seams": 0,
@@ -59,6 +59,26 @@
     "lowBridges": 0,
     "houseOnStreet": 100
   },
+  "bologna-nord": {
+    "blocked": 0,
+    "houseOnStreet": 6,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "bologna-gobetti": {
+    "blocked": 0,
+    "houseOnStreet": 18,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
   "paris": {
     "blocked": 0,
     "groundSteps": 0,
@@ -66,7 +86,7 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 0,
-    "lowBridges": 2,
+    "lowBridges": 0,
     "houseOnStreet": 23
   },
   "venice": {
@@ -86,7 +106,7 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 0,
-    "lowBridges": 2,
+    "lowBridges": 0,
     "houseOnStreet": 3
   },
   "rastignano": {
@@ -97,7 +117,7 @@
     "tunnels": 0,
     "steepDecks": 0,
     "lowBridges": 0,
-    "houseOnStreet": 34
+    "houseOnStreet": 27
   },
   "lyon": {
     "blocked": 0,
@@ -106,7 +126,7 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 27,
-    "lowBridges": 1,
-    "houseOnStreet": 49
+    "lowBridges": 0,
+    "houseOnStreet": 47
   }
 }

@@ -9,6 +9,7 @@ const tiles = new Map(); // "z/x/y" -> Promise<VectorTile | null>
 const lines = new WeakMap(); // VectorTile -> its road lines
 const open = new WeakMap(); // VectorTile -> ids of its open tunnels
 const OPEN_MAX = 60; // meters: longer tunnels are real ones
+const OPEN_MAX_FLAT = 250; // meters: the same for those that aren't on a layer below the ground
 
 export const decodeTile = (buffer) => (buffer?.byteLength ? new VectorTile(new PbfReader(new Uint8Array(buffer))) : null);
 
@@ -39,7 +40,8 @@ export const tunnelId = (raw) => [raw[0], raw[raw.length - 1]].map((q) => `${q.x
 
 /**
  * Short "tunnels" with nothing but bridges above them: streets that stay on the ground while the bridge
- * climbs over them. Set of tunnelIds. Only those well inside the tile, so no neighbour needs to know.
+ * climbs over them. Railways can't climb that much, so below them only those marked as underground count: the
+ * rest is dug in. Set of tunnelIds. Only those well inside the tile, so no neighbour needs to know.
  */
 export function openTunnels(tile) {
   let out = open.get(tile);
@@ -47,26 +49,26 @@ export function openTunnels(tile) {
   out = new Set();
   open.set(tile, out);
   const layer = tile.layers.transportation;
-  const tunnels = [];
-  const above = []; // [bridge?, line]
+  const tunnels = []; // [line, on a layer below the ground?]
+  const above = []; // [type, line]
   for (let i = 0; i < (layer?.length ?? 0); i++) {
     const f = layer.feature(i);
     const type = f.type === 2 ? classifyLine(f.properties) : null;
     if (!type) continue;
     for (const raw of f.loadGeometry()) {
-      if (type.tunnel && !type.foot && f.properties.layer < 0) tunnels.push(raw);
-      else if (!type.tunnel && !(type.foot && type.bridge)) above.push([type.bridge, raw]);
+      if (type.tunnel && !type.foot) tunnels.push([raw, f.properties.layer < 0]);
+      else if (!type.tunnel && !(type.foot && type.bridge)) above.push([type, raw]);
     }
   }
   if (!tunnels.length) return out;
   const E = layer.extent;
-  const max = (OPEN_MAX / 1700) * E; // a tile is about 1700 m wide at mid latitudes
-  for (const raw of tunnels) {
+  for (const [raw, layered] of tunnels) {
+    const max = ((layered ? OPEN_MAX : OPEN_MAX_FLAT) / 1700) * E; // a tile is about 1700 m wide at mid latitudes
     let length = 0;
     for (let i = 1; i < raw.length; i++) length += Math.hypot(raw[i].x - raw[i - 1].x, raw[i].y - raw[i - 1].y);
     if (length > max || raw.some((q) => q.x <= 0 || q.y <= 0 || q.x >= E || q.y >= E)) continue;
     const crossing = above.filter(([, line]) => crosses(raw, line));
-    if (crossing.length && crossing.every(([bridge]) => bridge)) out.add(tunnelId(raw));
+    if (crossing.length && crossing.every(([type]) => type.bridge && (layered || !type.rail))) out.add(tunnelId(raw));
   }
   return out;
 }

@@ -14,7 +14,7 @@ import {
 import { LineIndex, segDist, fitWidth, avoidWalls, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises, raisedStreets } from './roadNetwork.js';
 import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, splitSelf, clipLine, lerp } from './roadLines.js';
 import { decodeTile, keepTile, openTunnels, tunnelId } from './neighbours.js';
-import { seamHeights, wideNetwork } from './seams.js';
+import { addVertices, solveSeams, valuesAt, wideNetwork } from './seams.js';
 import { planTunnels, Trenches } from './underpass.js';
 import { packSolid } from './solids.js';
 
@@ -287,15 +287,17 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       addItems(base, raw, E, toLocal, { deck, passage: tunnel });
     }
   });
+  dropDeckPavements(bridgeLines, items);
   const crossed = crossingLevels(groundLines, bridgeLines, items.filter((r) => r.foot && !r.bridge && !r.passage && r.width >= PATH_WIDTH.pedestrian));
   const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n);
-  if (heights) await seamHeights({ z, x, y, tile, tileUrl, project }, bridgeLines);
+  const seams = heights ? await solveSeams({ z, x, y, tile, tileUrl, project }, bridgeLines) : { landings: [], raises: [], dips: [] };
+  const [landingUp, raisedTo] = [valuesAt(seams.landings), valuesAt(seams.raises)];
   // Twice: some bridges cross a street that is built up to reach another one.
-  let landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland);
-  const builtUpStreets = spreadRaises(landings, groundLines);
-  if (builtUpStreets.size) landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, raisedStreets(groundLines, builtUpStreets, landings));
+  let landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, undefined, landingUp);
+  const builtUpStreets = spreadRaises(landings, groundLines, raisedTo);
+  if (builtUpStreets.size) landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, raisedStreets(groundLines, builtUpStreets, landings), landingUp);
   const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines }, isPassage);
-  const raises = spreadRaises(landings, groundLines);
+  const raises = spreadRaises(landings, groundLines, raisedTo);
   const landingAt = new Map([...landings.values()].map((v) => [v.at, v.y]));
 
   // Tunnels run below whatever crosses them, and the roads leading there down in open trenches.
@@ -303,6 +305,11 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   const tileOf = ([e, n]) => `${e < bounds.minE ? -1 : e > bounds.maxE ? 1 : 0},${n < bounds.minN ? -1 : n > bounds.maxN ? 1 : 0}`;
   const plan = planTunnels({ ...network, tunnels: network.tunnels.filter((t) => !t.passage && !(t.cls === 'service' && !t.crossed)) }, (await wideHeights(z, x, y, bounds)) ?? heightAt, tileOf);
   const dips = sinkCrossings(bridgeLines, groundLines, { heightAt, raises, level: network.level, reachable: (p, d) => inland(p) > d });
+  const seamDip = valuesAt(seams.dips, (v) => v?.[0] ?? -1);
+  if (seams.dips.length) {
+    addVertices(groundLines, seams.dips.map(([p]) => p));
+    for (const l of groundLines) if (!l.rail) l.keys.forEach((k, i) => (seamDip(l.pts[i])?.[0] ?? 0) > (dips.get(k)?.[0] ?? 0) && dips.set(k, seamDip(l.pts[i])));
+  }
   for (const [k, v] of dips) {
     if (v[0] > (plan.sag.get(k)?.[0] ?? 0)) plan.sag.set(k, v);
   }
@@ -342,6 +349,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   // Ground-level lines beside a trench, cut where they would hang over it.
   const cutRoads = new Mesher();
   const cutMarkings = new Mesher();
+  const hanging = []; // their pieces to drive on (see surfaces)
   for (const r of items) r.sagAt = r.bridge ? r.deck.sagAt : r.source && !r.rail && !r.underpass ? slopeAlong(r.source, plan.sag) : null;
   const crossing = new LineIndex(); // whatever may pass over a tunnel's mouth
   for (const r of items) if (!r.bridge && !r.sagAt && !r.underpass && !r.passage) crossing.add(r.pts, r);
@@ -358,14 +366,16 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     trenches.add(r.covers ? cutLine(r.pts, c0, c1 || Infinity) : r.pts, r.width, floor, r.sagAt, mouths, closed);
     if (r.sagAt) [r.pts[0], r.pts[r.pts.length - 1]].forEach((p, i) => !ends[i] && r.sagAt(...p) > 0.1 && trenches.addEnd(p, r.width));
   }
-  /** Height of the road that a line joins at p (null = none); one that only passes a road in a trench stays up. */
+  /** Height of the road that a line joins at p (null = none); one that only passes a road in a trench stays up, one beside an embankment down. */
   const pinFor = (r, p) => {
     if (r.rail) return null;
     const own = heightAt(p[0], p[1]) + (raiseOf(r)?.(p[0], p[1]) ?? 0);
     const joins = (s, across, along) => Math.hypot(across, along) < 0.3 || Math.hypot(across, along - s.len) < 0.3;
     const over = new Set();
     profiled.near(p, 8, (s, across, along) => {
-      if (s.data.sagAt && !over.has(s.data) && s.data.exactY(p[0], p[1]) < own - 1.5) over.add(s.data);
+      if (over.has(s.data) || (!s.data.sagAt && !s.data.raised)) return;
+      const above = s.data.exactY(p[0], p[1]) - own;
+      if (s.data.sagAt ? above < -1.5 : above > 1.5) over.add(s.data);
     });
     if (over.size) profiled.near(p, 8, (s, across, along) => joins(s, across, along) && over.delete(s.data));
     return surfaceUnder(p, profiled, over);
@@ -406,6 +416,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     const yAt = bridge ? r.deck.deckAt : ground.at;
     r.yAt = yAt;
     if (ground) r.exactY = ground.exact;
+    if (ground && r.source) r.raised = r.source.keys.some((k) => raises.has(k));
     if (ground) {
       if (!rail) {
         // The car drives on the smoothed road surface, not the raw terrain.
@@ -414,7 +425,9 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
         const covered = (i) => s && (s[i] < r.covers[0] - 0.1 || (r.covers[1] && s[i + 1] > r.covers[1] + 0.1));
         for (let i = 0; i < ground.pts.length - 1; i++) {
           const [a, b] = [ground.pts[i], ground.pts[i + 1]];
-          surfaces.push(a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2, covered(i) ? -lineId : lineId);
+          const piece = [a[0], -a[1], gy[i] - lift, b[0], -b[1], gy[i + 1] - lift, width / 2, covered(i) ? -lineId : lineId];
+          if (hangs) hanging.push(piece);
+          else surfaces.push(...piece);
         }
       }
       // Ground lines are level across their width: where the slope falls away, a retaining wall.
@@ -486,6 +499,18 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   if (!trenches.empty) {
     for (const m of [areas, waters, cutRoads, cutMarkings]) trenches.cutMesher(m);
     if (terrain) terrain = trenches.cutTerrain(terrain);
+    for (const [ax, az, ay, bx, bz, by, ...rest] of hanging) {
+      // What's left of a piece, in steps of a meter.
+      const n = Math.max(1, Math.round(Math.hypot(bx - ax, bz - az)));
+      const at = (t) => [ax + (bx - ax) * t, az + (bz - az) * t, ay + (by - ay) * t];
+      let from = 0;
+      for (let i = 0; i <= n; i++) {
+        const [px, pz, py] = at(Math.min(1, (i + 0.5) / n));
+        if (i < n && !trenches.isOpen([px, -pz], py - 0.1)) continue;
+        if (i > from) surfaces.push(...at(from / n), ...at(i / n), ...rest);
+        from = i + 1;
+      }
+    }
     roads.append(cutRoads);
     markings.append(cutMarkings);
     const streetAbove = (p, floor) => {
@@ -1077,6 +1102,28 @@ function waterRings(tile) {
     }
   }
   return out;
+}
+
+/** Leaves out footbridges that run along a road bridge within its width: its pavement, mapped on its own. */
+function dropDeckPavements(bridgeLines, items) {
+  const decks = new LineIndex();
+  for (const l of bridgeLines) if (l.kind === 'road') decks.add(l.pts, l);
+  if (!decks.cells.size) return;
+  const dropped = new Set();
+  for (const l of bridgeLines) {
+    if (l.kind !== 'foot') continue;
+    const pts = densify(l.pts, 5);
+    const on = pts.filter((p) => {
+      let hit = false;
+      decks.near(p, 8, (s, across, along) => (hit ||= (s.data.layer ?? 1) === (l.layer ?? 1) && segDist(s, across, along) < s.data.width / 2));
+      return hit;
+    });
+    if (on.length > pts.length * 0.7) dropped.add(l);
+  }
+  if (!dropped.size) return;
+  const keep = (list, deckOf) => list.splice(0, list.length, ...list.filter((v) => !dropped.has(deckOf(v))));
+  keep(bridgeLines, (l) => l);
+  keep(items, (r) => r.deck);
 }
 
 /**

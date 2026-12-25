@@ -293,7 +293,7 @@ export class World {
     let road = -Infinity;
     let past = -Infinity; // the same for lines that end before this spot: the one going on from there counts
     let roof = false; // on the ground above a tunnel
-    let edge = -Infinity; // beside or past the end of a road in a trench: only counts off every road
+    let edge = -Infinity; // on the shoulder of a road: only counts off every road
     this.#decksAt('surfaceGrid', x, z, (deck, d, halfW, id, beyond) => {
       if (d > halfW + EDGE_BLEND) return;
       if (id < 0 && currentY > terrain - 2) {
@@ -303,8 +303,8 @@ export class World {
       const t = Math.max(0, d - halfW) / EDGE_BLEND;
       const y = deck + (terrain - deck) * t;
       if (y > currentY + 1.2) return;
-      if (t > 0 && terrain - deck > TRENCH) edge = Math.max(edge, y);
-      else if (beyond || t > 0) past = Math.max(past, y);
+      if (t > 0) edge = Math.max(edge, y);
+      else if (beyond) past = Math.max(past, y);
       else road = Math.max(road, y);
     });
     this.#decksAt('bridgeGrid', x, z, (deck, d, halfW, id, beyond) => {

@@ -34,7 +34,7 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
   any height, roofs can be landed and driven on, raised parts and archways can be passed below
 - `src/roadNetwork.js` – how roads relate: widths that fit dual carriageways and walls, junctions, bridge decks solved
   as one network (viaducts stay up across OSM way splits)
-- `src/seams.js` – bridges across a tile edge: solves both tiles together, so the halves meet at the same height
+- `src/seams.js` – bridges at a tile edge: solves both tiles together, so the halves meet at the same height and embankments and dips may cross it
 - `src/underpass.js` – road tunnels, from railway underpasses to long ones below a hill: ramps, trenches cut into the
   terrain, walls (planned together with the four neighbouring tiles; tunnels spanning three or more tiles are left out)
 - `src/neighbours.js` – decoded neighbouring tiles, shared by the two above

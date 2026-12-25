@@ -60,7 +60,9 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) 
       });
       return { t, line, layer: Math.max(1, -(t.layer ?? -1)) };
     });
-    const mouths = [...nodes].filter(([k]) => links.has(k));
+    // Not where a street above happens to share a vertex with the tunnel passing below it.
+    const through = new Set(group.flatMap((t) => t.keys.slice(1, -1)));
+    const mouths = [...nodes].filter(([k]) => links.has(k) && !through.has(k));
     for (const [, v] of mouths) v.mouth = true;
     if (touched.size > 2 || mouths.length < 2 || [...nodes].some(([k, v]) => v.near.length === 1 && !v.mouth && edge.has(k))) continue;
 
@@ -96,6 +98,7 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) 
       const here = out.get(k)[0];
       const roads = links.get(k) ?? [];
       if (edge.has(k) && roads.length < 2 && !from.has(k)) return null; // goes on where we can't follow
+      if (roads.length < 2 && !from.has(k) && here > 1) return null; // ends in a pit
       for (const { to, a, b, rail } of roads) {
         if (rail) return null;
         const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -260,6 +263,12 @@ export class Trenches {
 
   touches(pts, pad) {
     return densify(pts, 6).some(([e, n]) => this.#near([[e - pad, n - pad], [e + pad, n + pad]]).size);
+  }
+
+  /** Is p in the open hole of a road that lies below y? */
+  isOpen(p, y) {
+    for (const h of this.#near([p])) if (h.road && h.road.yAt(...p) < y && h.ring.every((a, i) => cross(a, h.ring[(i + 1) % h.ring.length], p) > 0)) return true;
+    return false;
   }
 
   /** Is p (at height y) on another sunken road of about the same level? */
