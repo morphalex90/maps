@@ -11,6 +11,7 @@ const LEVEL = 5.5; // further down per layer, where tunnels cross
 const GRADES = [0.08, 0.11, 0.15]; // ramps, steeper where there is no room
 const MAX_GRADE = 0.2; // of a tunnel between mouths at different heights
 const MARGIN = 0.3; // kerb between the carriageway and the trench wall
+const OVERLAP = 7; // meters between the middles of two branches
 const PARAPET = 0.9;
 const SUNK = 0.02; // meters below ground from which a road needs a trench
 
@@ -18,12 +19,13 @@ const SUNK = 0.02; // meters below ground from which a road needs a trench
  * Decides how deep tunnels and the roads leading into them lie. Works on a network that reaches into
  * the neighbouring tiles, so that both sides of a tile edge come to the same result.
  * tunnels, ground: [{ pts, keys }] cut at tile edges; ground lines with `rail` can't be lowered, nor can
- * the vertices in `level`; edge = vertices on tile edges. tileOf(p) = which tile a point is in.
+ * the vertices in `level`; edge = vertices on tile edges. tileOf(p) = which tile a point is in,
+ * streetAt(vertex id) = height of the streets there where they leave the ground (see grades.js).
  * Tunnels with fewer than two mouths, that span more than two tiles or have no room for their ramps are left out.
  * Returns { tunnels: Map tunnel -> (e, n) => road height, portals: Map "e,n" -> road height,
  * closed: Set of "e,n" where a branch ends underground, sag: Map vertex id -> [meters below ground, grade at which that decreases along the roads] }.
  */
-export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) {
+export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf, streetAt = () => undefined) {
   const plan = { tunnels: new Map(), portals: new Map(), closed: new Set(), sag: new Map() };
   if (!tunnels.length) return plan;
   const links = new Map();
@@ -63,7 +65,7 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) 
     // Not where a street above happens to share a vertex with the tunnel passing below it.
     const through = new Set(group.flatMap((t) => t.keys.slice(1, -1)));
     const mouths = [...nodes].filter(([k]) => links.has(k) && !through.has(k));
-    for (const [, v] of mouths) v.mouth = true;
+    for (const [k, v] of mouths) Object.assign(v, { mouth: true, ground: streetAt(k) ?? v.ground });
     if (touched.size > 2 || mouths.length < 2 || [...nodes].some(([k, v]) => v.near.length === 1 && !v.mouth && edge.has(k))) continue;
 
     // Straight from mouth to mouth, but always covered, and deeper on lower layers.
@@ -75,6 +77,14 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) 
     }
     const grade = Math.max(GRADES[0], 1.05 * Math.max(...all.flatMap((v) => v.near.map(([o, d]) => (d < 1 ? 0 : Math.abs(o.line - v.line) / d)))));
     if (grade > MAX_GRADE) continue;
+    const closed = all.filter((v) => v.near.length === 1 && !v.mouth);
+    // Where branches overlap beside a fork they lie at the same height.
+    lines.forEach(({ line, layer }, i) => {
+      for (const o of lines.slice(i + 1)) {
+        if (o.layer !== layer) continue;
+        for (const a of line) for (const b of o.line) if (a !== b && Math.hypot(a.p[0] - b.p[0], a.p[1] - b.p[1]) < OVERLAP && !a.near.some(([v]) => v === b)) join(a, b);
+      }
+    });
     const y = spread(all, (v) => v.want, grade);
     const from = new Map(mouths.map(([k, v]) => [k, v.ground - y.get(v)]));
     if (Math.max(...from.values()) > MAX_DEPTH) continue;
@@ -83,7 +93,7 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf) 
     if (!ramps) continue;
     for (const [k, v] of ramps) if (v[0] > (plan.sag.get(k)?.[0] ?? 0)) plan.sag.set(k, v);
     for (const [, v] of mouths) plan.portals.set(`${v.p}`, y.get(v));
-    for (const v of all) if (v.near.length === 1 && !v.mouth) plan.closed.add(`${v.p}`);
+    for (const v of closed) plan.closed.add(`${v.p}`);
     for (const { t, line } of lines) plan.tunnels.set(t, profileSampler(line.map((v) => v.p), line.map((v) => y.get(v)), 0));
   }
   return plan;
@@ -246,6 +256,16 @@ export class Trenches {
     }
   }
 
+  /** A sunken road of a neighbouring tile: only keeps walls from standing in its way. */
+  addForeign(line, width, yAt, sagAt) {
+    const pts = densify(line, 3);
+    const half = width / 2 + MARGIN;
+    const [L, R] = [offsetLine(pts, half), offsetLine(pts, -half)];
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (sagAt(...pts[i]) > SUNK || sagAt(...pts[i + 1]) > SUNK) this.#addHole([R[i], R[i + 1], L[i + 1], L[i]], { yAt }, false);
+    }
+  }
+
   /** Rounds off a sunken road's end, where it meets another at an angle. */
   addEnd(p, width) {
     const r = width / 2 + MARGIN;
@@ -386,14 +406,21 @@ export class Trenches {
       for (const edge of [L, R]) {
         for (let i = 0; i < pts.length - 1; i++) {
           if (!deep[i] && !deep[i + 1]) continue;
-          const [a, b] = [edge[i], edge[i + 1]];
-          if (this.#inside([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], road, yAt(...pts[i]))) continue; // opens into another one
-          const [ya, yb] = [yAt(...pts[i]), yAt(...pts[i + 1])];
-          const [ga, gb] = [heightAt(...a), heightAt(...b)];
-          const rail = !covered && Math.max(ga - ya, gb - yb) > 0.8 ? PARAPET : 0.03;
-          const [ta, tb] = covered ? [ceiling(a, ya), ceiling(b, yb)] : [Math.min(Math.max(ga, ya) + rail, roofAt(a, ya)), Math.min(Math.max(gb, yb) + rail, roofAt(b, yb))]; // no parapet across a street
-          quad(a, b, Math.min(ya, ga) - 0.3, Math.min(yb, gb) - 0.3, ta, tb);
-          if (covered || rail === PARAPET) block(a, b, Math.min(ya, yb) - 0.5, covered ? Math.min(ta, tb) : Math.max(ta, tb));
+          const [y0, y1] = [yAt(...pts[i]), yAt(...pts[i + 1])];
+          const at = (t) => [edge[i][0] + (edge[i + 1][0] - edge[i][0]) * t, edge[i][1] + (edge[i + 1][1] - edge[i][1]) * t];
+          const opens = (t) => this.#inside(at(t), road, y0); // into another one
+          // Finer where another one begins.
+          const n = opens(0) === opens(0.5) && opens(0.5) === opens(1) ? 1 : 4;
+          for (let j = 0; j < n; j++) {
+            if (opens((j + 0.5) / n)) continue;
+            const [a, b] = [at(j / n), at((j + 1) / n)];
+            const [ya, yb] = [y0 + ((y1 - y0) * j) / n, y0 + ((y1 - y0) * (j + 1)) / n];
+            const [ga, gb] = [heightAt(...a), heightAt(...b)];
+            const rail = !covered && Math.max(ga - ya, gb - yb) > 0.8 ? PARAPET : 0.03;
+            const [ta, tb] = covered ? [ceiling(a, ya), ceiling(b, yb)] : [Math.min(Math.max(ga, ya) + rail, roofAt(a, ya)), Math.min(Math.max(gb, yb) + rail, roofAt(b, yb))]; // no parapet across a street
+            quad(a, b, Math.min(ya, ga) - 0.3, Math.min(yb, gb) - 0.3, ta, tb);
+            if (covered || rail === PARAPET) block(a, b, Math.min(ya, yb) - 0.5, covered ? Math.min(ta, tb) : Math.max(ta, tb));
+          }
         }
       }
       if (!covered) continue;

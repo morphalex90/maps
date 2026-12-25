@@ -4,6 +4,7 @@ import { neighbourTile, tileLines } from './neighbours.js';
 import { LineIndex, crossingLevels, joinCrossings, joinLooseEnds, sinkCrossings, solveBridges, spreadRaises } from './roadNetwork.js';
 import { densify } from './meshing.js';
 import { PATH_WIDTH } from './roadLines.js';
+import { profileSampler } from './streetDetail.js';
 import { pairHeights } from './terrain.js';
 import { tileBounds, tileToLonLat } from './tilemath.js';
 
@@ -12,15 +13,16 @@ const BESIDE = 200; // tile units from the edge within which buildings of this t
 const AROUND = 80; // meters around tunnels and bridges in which streets may leave the ground
 const NEAR = 240; // tile units from the edge within which a bridge's embankments may reach across it
 const REACH = 600; // tile units from the edge within which streets matter to those bridges
+const SHARED = 250; // meters from the edge within which both tiles know how streets climb (see REACH in grades.js)
 const EPS = 1e-6;
 
 /**
  * What the bridges at the tile's edges need both tiles to agree on. Sets `y` (meters, without lift) on the
  * tile-edge crossings (line.edges: [{ i, at: tile units }]) of the tile's bridge lines. Returns lists of
  * [point, value]: landings = meters a bridge's end is built up, raises = the same for the vertices of the
- * streets around, dips = [meters below ground, grade] where they pass below a deck.
+ * streets around (both above where streetAt(p), see grades.js, has them), dips = [meters below ground, grade] where they pass below a deck.
  */
-export async function solveSeams({ z, x, y, tile, tileUrl, project }, bridgeLines) {
+export async function solveSeams({ z, x, y, tile, tileUrl, project, streetAt = () => undefined }, bridgeLines) {
   const out = { landings: [], raises: [], dips: [] };
   const sides = [[-1, 0, (q) => q.x, 0], [1, 0, (q) => q.x, 1], [0, -1, (q) => q.y, 0], [0, 1, (q) => q.y, 1]];
   await Promise.all(sides.map(async ([dx, dy, across, far]) => {
@@ -32,7 +34,7 @@ export async function solveSeams({ z, x, y, tile, tileUrl, project }, bridgeLine
     for (const t of parts) t.bounds = tileBounds(t.x, t.y, project, z);
     const heightAt = await pairHeights(z, parts[0], parts[1]);
     if (!heightAt) return;
-    const pair = solvePair(parts, dx !== 0, heightAt, project, z);
+    const pair = solvePair(parts, dx !== 0, heightAt, project, z, streetAt);
     for (const k of ['landings', 'raises', 'dips']) out[k].push(...pair[k]);
     const seam = pair.seam.map((s) => ({ ...s, t: parts[0].mine ? s.tA : s.tB }));
     const own = bridgeLines.flatMap((l) => l.edges.filter((q) => Math.abs(across(q.at) - far * l.extent) < EPS).map((q) => ({ l, q })));
@@ -52,7 +54,7 @@ const bridgesNear = (tile, across, far) => tileLines(tile).some(({ type, E, piec
  * The bridges at the edge between two tiles: { seam: [{ kind, tA, tB, y }] = deck heights where they cross
  * it, t = position along it; landings, raises, dips: see solveSeams }.
  */
-function solvePair(tiles, beside, heightAt, project, z) {
+function solvePair(tiles, beside, heightAt, project, z, streetAt) {
   const bridges = [];
   const ground = [];
   const walks = [];
@@ -138,19 +140,30 @@ function solvePair(tiles, beside, heightAt, project, z) {
   const crossed = crossingLevels(ground, bridges, walks);
   const out = { seam: [], landings: [], raises: [], dips: [] };
   const inTile = ([e, n]) => Math.max(...tiles.map(({ bounds: q }) => Math.min(e - q.minE, q.maxE - e, n - q.minN, q.maxN - n)));
-  if (beyond.size) solveBridges(bridges.filter((l) => beyond.has(l)), groundKeys, heightAt, crossed, inTile);
+  const [first, second] = tiles.map((t) => t.bounds);
+  const lift = (p) => {
+    if (Math.abs(beside ? p[0] - (first.maxE + second.minE) / 2 : p[1] - (first.minN + second.maxN) / 2) > SHARED) return 0;
+    const by = (streetAt(p) ?? NaN) - heightAt(...p);
+    return Math.abs(by) > 0.3 ? by : 0;
+  };
+  const offsetOf = (l) => {
+    const by = l.pts.map(lift);
+    return by.some(Boolean) ? profileSampler(l.pts, by, 0) : null;
+  };
+  if (beyond.size) solveBridges(bridges.filter((l) => beyond.has(l)), groundKeys, heightAt, crossed, inTile, undefined, lift);
   if (whole.size) {
     const [a, b] = tiles.map((t) => t.bounds);
     const all = { minE: Math.min(a.minE, b.minE), maxE: Math.max(a.maxE, b.maxE), minN: Math.min(a.minN, b.minN), maxN: Math.max(a.maxN, b.maxN) };
     const inPair = ([e, n]) => Math.min(e - all.minE, all.maxE - e, n - all.minN, all.maxN - n);
     const lines = bridges.filter((l) => whole.has(l));
-    const landings = solveBridges(lines, groundKeys, heightAt, crossed, inPair);
+    const landings = solveBridges(lines, groundKeys, heightAt, crossed, inPair, undefined, lift);
+    for (const v of landings.values()) v.raise = Math.max(0, v.raise - lift(v.at.split(',').map(Number)));
     const streets = ground.filter((l) => l.near);
     joinLooseEnds(streets.filter((l) => !l.rail), edgeKeys, true);
     joinCrossings(streets.filter((l) => !l.rail));
     const raises = spreadRaises(landings, streets);
     const level = new Set([...tunnelKeys, ...bridges.flatMap((l) => [l.keys[0], l.keys[l.keys.length - 1]])]);
-    const dips = sinkCrossings(lines, streets, { heightAt, raises, level, reachable: (p, d) => inPair(p) > d });
+    const dips = sinkCrossings(lines, streets, { heightAt, raises, level, reachable: (p, d) => inPair(p) > d, offsetOf });
     for (const l of lines) l.keys.forEach((k, i) => landings.get(k)?.raise > 0.05 && out.landings.push([l.pts[i], landings.get(k).raise]));
     for (const l of streets) {
       l.keys.forEach((k, i) => {
@@ -197,11 +210,11 @@ export function addVertices(lines, points) {
  * The car roads around a tile as one network with its own: own = { ground, tunnels, bridges }, lines { pts, keys,
  * raw (tile units), rail } cut at the tile's edges. Lines of the four tiles beside it are added in the
  * same units and share a vertex with the own line they continue.
- * Returns { ground, tunnels, level: vertex ids where bridges start, edge: ids on a tile edge, beside:
+ * Returns { ground, tunnels, bridges, far: streets and bridges of the tiles at its corners, level: vertex ids where bridges start, edge: ids on a tile edge, beside:
  * [{ pts, width }] = streets just across the edge }.
  */
 export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage) {
-  const net = { ground: [...own.ground], tunnels: [...own.tunnels], level: new Set(), edge: new Set(), beside: [] };
+  const net = { ground: [...own.ground], tunnels: [...own.tunnels], bridges: [...own.bridges], level: new Set(), edge: new Set(), beside: [] };
   const ends = []; // of own lines, on the tile's edge
   const E = 4096;
   const onEdge = (p) => [p.x, p.y].some((c) => Math.abs(c) < EPS || Math.abs(c - E) < EPS);
@@ -219,12 +232,26 @@ export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage)
       const street = !type.rail && !type.tunnel && !type.bridge && type.width >= 2.5;
       if (type.foot && !street) continue;
       const raw = piece.map((p) => ({ x: p.x + dx * E, y: p.y + dy * E }));
-      const l = { raw, pts: raw.map((p) => project(tileToLonLat(x + p.x / E, y + p.y / E, z))), keys: raw.map((p) => p.x * 65536 + p.y), rail: type.rail, open: [], edges: [] };
+      const l = { raw, pts: raw.map((p) => project(tileToLonLat(x + p.x / E, y + p.y / E, z))), keys: raw.map((p) => p.x * 65536 + p.y), rail: type.rail, cls, width: type.width, open: [], edges: [] };
       if (street && raw.some((p) => Math.max(-p.x, p.x - E, -p.y, p.y - E) < BESIDE)) net.beside.push({ pts: l.pts, width: type.width });
       if (type.foot) continue;
       const last = raw.length - 1;
       if (type.bridge) {
-        for (const i of [0, last]) if (!onEdge(piece[i])) net.level.add(l.keys[i]);
+        for (const i of [0, last]) {
+          if (!onEdge(piece[i])) {
+            net.level.add(l.keys[i]);
+            continue;
+          }
+          let best = null;
+          for (const o of own.bridges) {
+            for (const q of o.edges) {
+              const d = Math.hypot(q.at.x - raw[i].x, q.at.y - raw[i].y);
+              if (o.kind === type.kind && d < (best?.d ?? SNAP)) best = { d, key: o.keys[q.i] };
+            }
+          }
+          if (best) l.keys[i] = best.key;
+        }
+        net.bridges.push(Object.assign(l, { kind: type.kind, open: [0, last].map((i) => onEdge(piece[i])) }));
         continue;
       }
       for (const i of [0, last]) {
@@ -241,15 +268,22 @@ export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage)
         net.edge.add(l.keys[i]);
       }
       if (!type.tunnel) net.ground.push(l);
-      else net.tunnels.push(Object.assign(l, { tunnel: true, cls, layer, layered: layer < 0 }));
+      else net.tunnels.push(Object.assign(l, { tunnel: true, layer, layered: layer < 0 }));
     }
   });
+  const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+  const diagonal = await Promise.all(corners.map(([dx, dy]) => neighbourTile(tileUrl, z, x + dx, y + dy)));
+  net.far = corners.flatMap(([dx, dy], i) => tileLines(diagonal[i]).flatMap(({ type, cls, piece }) => {
+    if (type.foot || type.rail || type.tunnel) return [];
+    const raw = piece.map((p) => ({ x: p.x + dx * E, y: p.y + dy * E }));
+    return { pts: raw.map((p) => project(tileToLonLat(x + p.x / E, y + p.y / E, z))), keys: raw.map((p) => p.x * 65536 + p.y), cls, width: type.width, kind: type.bridge ? type.kind : undefined, open: [0, piece.length - 1].map((i) => onEdge(piece[i])) };
+  }));
   // Junctions matter where streets leave the ground's level: around tunnels and bridges.
   const around = new Set();
   const cells = ({ pts }, fn) => {
     for (const [e, n] of densify(pts, AROUND / 2)) fn(Math.floor(e / AROUND), Math.floor(n / AROUND));
   };
-  for (const l of [...net.tunnels, ...own.bridges]) {
+  for (const l of [...net.tunnels, ...net.bridges]) {
     cells(l, (i, j) => {
       for (const u of [-1, 0, 1]) for (const v of [-1, 0, 1]) around.add(`${i + u},${j + v}`);
     });

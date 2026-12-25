@@ -29,9 +29,17 @@ export const CASES = [
     { line: [9, -13, 16.5, 36], y: 102.7 }, // Via Andrea Costa, a "tunnel" below nothing but a bridge
     { line: [22, 35.5, -55, 81.7], y: 106.3 }, // SP65VAR, over it
   ] },
+  { name: 'roma', at: [41.91, 12.53], drives: [
+    { line: [159, 757, 176.5, 730], y: 26.5 }, // into a tunnel beside a wider street that stays up
+  ] },
+  { name: 'positano', at: [40.628, 14.485], drives: [
+    { line: [-440, -215, -419, -219], y: 210.3 }, // SS163 on the cliff, across a tile edge
+  ] },
+  { name: 'torino-sud', at: [45.023, 7.65] }, // a hole in the elevation data
+  { name: 'livorno', at: [43.55, 10.31] }, // harbour and moats across a tile edge
   { name: 'lyon', at: [45.764, 4.8357], drives: [
-    { line: [-706, -1037, -608, -1026], low: true, y: 187.6 }, // Tunnel de la Croix-Rousse, 65 m below the hill
-    { line: [-192, -983, -80, -972], low: true, y: 190.9 }, // across a tile edge underground
+    { line: [-706, -1037, -608, -1026], low: true, y: 182.4 }, // Tunnel de la Croix-Rousse, far below the hill
+    { line: [-192, -983, -80, -972], low: true, y: 183.6 }, // across a tile edge underground
     { line: [431, -343, 426, -389], low: true }, // a ramp across a tile edge
   ] },
   { name: 'la-bridges', at: [34.056, -118.248], measure: false, drives: [

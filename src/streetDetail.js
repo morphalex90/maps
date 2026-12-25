@@ -251,16 +251,17 @@ const DIP = 0.05; // meters the smoothed road may sit below the terrain (eaten b
  * and shared by the whole cross-section. Never more than DIP below the terrain under the road
  * (no ground poking through). Ends are not smoothed, so roads meeting at a junction match there.
  * pinAt(p) = height of a road already there (or null): this one meets it and eases off over PIN_EASE.
- * raiseAt(e, n) = height of the embankment the road runs on, if any.
+ * raiseAt(e, n) = height of the embankment the road runs on, if any; offsetAt = how far its course leaves the ground
+ * otherwise (see grades.js).
  * Returns { pts, y, at(e, n), exact(e, n) } with pts densified and lift included.
  */
-export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, raiseAt = null, cut = null) {
+export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, raiseAt = null, cut = null, offsetAt = null) {
   const pts = densify(line, 6);
   const s = polylineLengths(pts);
   const L = s[s.length - 1];
   const left = offsetLine(pts, halfW);
   const right = offsetLine(pts, -halfW);
-  const need = pts.map((p, i) => Math.max(heightAt(p[0], p[1]), heightAt(left[i][0], left[i][1]), heightAt(right[i][0], right[i][1])));
+  const need = pts.map((p, i) => Math.max(heightAt(p[0], p[1]), heightAt(left[i][0], left[i][1]), heightAt(right[i][0], right[i][1])) + (offsetAt?.(p[0], p[1]) ?? 0));
   const y = need.map((h, i) => {
     const r = Math.min(SMOOTH_R, s[i], L - s[i]);
     if (r <= 0) return h + lift;
@@ -287,7 +288,8 @@ export function roadProfile(line, heightAt, halfW, lift, pinAt = () => null, rai
     const [p, q] = [pts[i], pts[j]];
     const len = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
     const side = [((p[1] - q[1]) / len) * cut.halfW, ((q[0] - p[0]) / len) * cut.halfW];
-    y[i] = Math.max(heightAt(...p), heightAt(p[0] + side[0], p[1] + side[1]), heightAt(p[0] - side[0], p[1] - side[1])) + raise[i] + lift;
+    const street = offsetAt?.ends?.[end] ?? Math.max(heightAt(...p), heightAt(p[0] + side[0], p[1] + side[1]), heightAt(p[0] - side[0], p[1] - side[1]));
+    y[i] = street + raise[i] + lift;
   }
   const pins = [];
   const first = new Map(); // where a line meets itself, it has one height

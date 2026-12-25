@@ -153,7 +153,7 @@ export function testCollisions({ perKind = 12, fuzz = 60 } = {}) {
     // Dropped onto the roof.
     attempt(b.pitched ? 'pitchedRoof' : 'flatRoof', spot.x, spot.z, () => {
       launch(spot.x, spot.z, random() * 6.28, top + 4);
-      const bad = run(2, {}, notInside);
+      const bad = run(4, {}, notInside); // small ones it slides off
       if (bad) return bad;
       const p = car.position;
       const roof = topAt(p.x, p.z);

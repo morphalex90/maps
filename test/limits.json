@@ -7,17 +7,17 @@
     "tunnels": 1,
     "steepDecks": 0,
     "lowBridges": 1,
-    "houseOnStreet": 190
+    "houseOnStreet": 187
   },
   "nyc": {
     "blocked": 0,
     "groundSteps": 0,
     "bridgeSteps": 0,
-    "seams": 0,
+    "seams": 1,
     "tunnels": 0,
     "steepDecks": 0,
     "lowBridges": 0,
-    "houseOnStreet": 15
+    "houseOnStreet": 27
   },
   "la": {
     "blocked": 0,
@@ -25,19 +25,19 @@
     "bridgeSteps": 0,
     "seams": 0,
     "tunnels": 0,
-    "steepDecks": 22,
-    "lowBridges": 2,
-    "houseOnStreet": 3
+    "steepDecks": 0,
+    "lowBridges": 1,
+    "houseOnStreet": 1
   },
   "tokyo": {
-    "blocked": 1,
-    "groundSteps": 2,
+    "blocked": 0,
+    "groundSteps": 0,
     "bridgeSteps": 0,
-    "seams": 1,
+    "seams": 0,
     "tunnels": 0,
-    "steepDecks": 8,
-    "lowBridges": 7,
-    "houseOnStreet": 256
+    "steepDecks": 3,
+    "lowBridges": 12,
+    "houseOnStreet": 239
   },
   "milan": {
     "blocked": 0,
@@ -47,7 +47,7 @@
     "tunnels": 0,
     "steepDecks": 0,
     "lowBridges": 1,
-    "houseOnStreet": 32
+    "houseOnStreet": 13
   },
   "bologna": {
     "blocked": 0,
@@ -61,7 +61,7 @@
   },
   "bologna-nord": {
     "blocked": 0,
-    "houseOnStreet": 6,
+    "houseOnStreet": 0,
     "groundSteps": 0,
     "bridgeSteps": 0,
     "seams": 0,
@@ -107,7 +107,7 @@
     "tunnels": 0,
     "steepDecks": 0,
     "lowBridges": 0,
-    "houseOnStreet": 3
+    "houseOnStreet": 2
   },
   "rastignano": {
     "blocked": 0,
@@ -117,7 +117,47 @@
     "tunnels": 0,
     "steepDecks": 0,
     "lowBridges": 0,
-    "houseOnStreet": 27
+    "houseOnStreet": 25
+  },
+  "roma": {
+    "blocked": 0,
+    "houseOnStreet": 10,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 7,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "positano": {
+    "blocked": 0,
+    "houseOnStreet": 14,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 3,
+    "lowBridges": 0
+  },
+  "torino-sud": {
+    "blocked": 0,
+    "houseOnStreet": 11,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "livorno": {
+    "blocked": 0,
+    "houseOnStreet": 43,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
   },
   "lyon": {
     "blocked": 0,
@@ -125,8 +165,8 @@
     "bridgeSteps": 0,
     "seams": 0,
     "tunnels": 0,
-    "steepDecks": 27,
-    "lowBridges": 0,
-    "houseOnStreet": 47
+    "steepDecks": 0,
+    "lowBridges": 1,
+    "houseOnStreet": 54
   }
 }

@@ -15,6 +15,7 @@ import { LineIndex, segDist, fitWidth, avoidWalls, onOtherRoad, surfaceUnder, cr
 import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, splitSelf, clipLine, lerp } from './roadLines.js';
 import { decodeTile, keepTile, openTunnels, tunnelId } from './neighbours.js';
 import { addVertices, solveSeams, valuesAt, wideNetwork } from './seams.js';
+import { easeGrades } from './grades.js';
 import { planTunnels, Trenches } from './underpass.js';
 import { packSolid } from './solids.js';
 
@@ -247,8 +248,8 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       const pts = piece.map(toLocal);
       const item = { ...base, ...more, pts, caps: [inner(piece[0]), inner(piece[piece.length - 1])] };
       if (!base.bridge && !base.foot) {
-        item.source = { pts: [...pts], keys: piece.map((q) => q.x * 65536 + q.y), raw: piece, rail: base.rail, width: base.width, open: [], edges: [] };
-        if (base.tunnel) Object.assign(item.source, { tunnel: true, cls: base.cls, layer: base.layer, layered: base.layer < 0, item });
+        item.source = { pts: [...pts], keys: piece.map((q) => q.x * 65536 + q.y), raw: piece, rail: base.rail, cls: base.cls, width: base.width, open: [], edges: [] };
+        if (base.tunnel) Object.assign(item.source, { tunnel: true, layer: base.layer, layered: base.layer < 0, item });
         (base.tunnel ? tunnels : groundLines).push(item.source);
       }
       if (!item.source?.tunnel) items.push(item);
@@ -280,7 +281,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
         const { line, crossings } = splitAtEdges(raw, E);
         deck = {
           pts: line.map(toLocal), keys: line.map((q) => q.x * 65536 + q.y), layer: lyr, kind, width, lift,
-          extent: E, open: [beyond(raw[0]), beyond(raw[raw.length - 1])], edges: crossings.map((i) => ({ i, at: line[i] })),
+          extent: E, cls, open: [beyond(raw[0]), beyond(raw[raw.length - 1])], edges: crossings.map((i) => ({ i, at: line[i] })),
         };
         bridgeLines.push(deck);
       } else if (!tunnel || foot || !(lyr < 0)) for (const k of keys) groundKeys.add(k);
@@ -290,21 +291,42 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   dropDeckPavements(bridgeLines, items);
   const crossed = crossingLevels(groundLines, bridgeLines, items.filter((r) => r.foot && !r.bridge && !r.passage && r.width >= PATH_WIDTH.pedestrian));
   const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n);
-  const seams = heights ? await solveSeams({ z, x, y, tile, tileUrl, project }, bridgeLines) : { landings: [], raises: [], dips: [] };
+  const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines }, isPassage);
+  const wideAt = (await wideHeights(z, x, y, bounds)) ?? heightAt;
+  // Streets on steep slopes get a course of their own. Bridges end on it, not on the river bank below it, and tunnels too.
+  const eased = easeGrades([...network.ground, ...network.bridges, ...network.far], wideAt, { inland, bounds });
+  const seams = heights ? await solveSeams({ z, x, y, tile, tileUrl, project, streetAt: eased?.near }, bridgeLines) : { landings: [], raises: [], dips: [] };
   const [landingUp, raisedTo] = [valuesAt(seams.landings), valuesAt(seams.raises)];
   // Twice: some bridges cross a street that is built up to reach another one.
   let landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, undefined, landingUp);
   const builtUpStreets = spreadRaises(landings, groundLines, raisedTo);
   if (builtUpStreets.size) landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, raisedStreets(groundLines, builtUpStreets, landings), landingUp);
-  const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines }, isPassage);
-  const raises = spreadRaises(landings, groundLines, raisedTo);
-  const landingAt = new Map([...landings.values()].map((v) => [v.at, v.y]));
 
   // Tunnels run below whatever crosses them, and the roads leading there down in open trenches.
   for (const l of bridgeLines) for (const k of [l.keys[0], l.keys[l.keys.length - 1]]) network.level.add(k);
   const tileOf = ([e, n]) => `${e < bounds.minE ? -1 : e > bounds.maxE ? 1 : 0},${n < bounds.minN ? -1 : n > bounds.maxN ? 1 : 0}`;
-  const plan = planTunnels({ ...network, tunnels: network.tunnels.filter((t) => !t.passage && !(t.cls === 'service' && !t.crossed)) }, (await wideHeights(z, x, y, bounds)) ?? heightAt, tileOf);
-  const dips = sinkCrossings(bridgeLines, groundLines, { heightAt, raises, level: network.level, reachable: (p, d) => inland(p) > d });
+  const plan = planTunnels({ ...network, tunnels: network.tunnels.filter((t) => !t.passage && !(t.cls === 'service' && !t.crossed)) }, wideAt, tileOf, eased?.at);
+  const lifts = new Map(); // "e,n" -> meters a bridge's end comes up (or down) that way
+  if (eased) {
+    for (const [k, v] of landings) {
+      const by = plan.sag.has(k) ? 0 : (eased.at(k) ?? NaN) - (v.y - v.raise);
+      if (Math.abs(by) > 0.3) lifts.set(v.at, by);
+    }
+    if (bridgeLines.length) {
+      const streets = spreadRaises(landings, groundLines, raisedTo);
+      landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, raisedStreets(groundLines, streets, landings, eased), (p) => {
+        const [up, lift] = [landingUp(p) ?? 0, lifts.get(`${p}`) ?? 0];
+        return up + lift;
+      });
+      for (const v of landings.values()) v.raise = Math.max(0, v.raise - (lifts.get(v.at) ?? 0));
+    }
+  }
+  const raises = spreadRaises(landings, groundLines, raisedTo);
+  const landingAt = new Map([...landings.values()].map((v) => [v.at, v.y]));
+  // Where they still differ, the streets come to meet the bridges.
+  const ends = groundLines.flatMap((l) => (l.rail ? [] : l.keys.flatMap((key, i) => (landings.has(key) && !plan.sag.has(key) ? [{ key, p: l.pts[i], y: landings.get(key).y - landings.get(key).raise }] : []))));
+  const offsetOf = eased?.meeting(ends) ?? null;
+  const dips = sinkCrossings(bridgeLines, groundLines, { heightAt, raises, level: network.level, reachable: (p, d) => inland(p) > d, offsetOf });
   const seamDip = valuesAt(seams.dips, (v) => v?.[0] ?? -1);
   if (seams.dips.length) {
     addVertices(groundLines, seams.dips.map(([p]) => p));
@@ -319,9 +341,9 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     else if (!t.layered && polylineLengths(t.pts).at(-1) <= PASSAGE_MAX) items.push(t.item);
   }
   /** How far an item is lifted by an embankment (or sunk, negative) along its course; null = not at all. */
-  const raiseOf = ({ source, sagAt }) => {
+  const raiseOf = ({ source, dipAt }) => {
     const up = source ? slopeAlong(source, raises) : null;
-    return sagAt ? (e, n) => (up?.(e, n) ?? 0) - sagAt(e, n) : up;
+    return dipAt ? (e, n) => (up?.(e, n) ?? 0) - dipAt(e, n) : up;
   };
 
   const mapped = new LineIndex();
@@ -350,7 +372,13 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   const cutRoads = new Mesher();
   const cutMarkings = new Mesher();
   const hanging = []; // their pieces to drive on (see surfaces)
-  for (const r of items) r.sagAt = r.bridge ? r.deck.sagAt : r.source && !r.rail && !r.underpass ? slopeAlong(r.source, plan.sag) : null;
+  for (const r of items) {
+    r.dipAt = r.bridge ? r.deck.sagAt : r.source && !r.rail && !r.underpass ? slopeAlong(r.source, plan.sag) : null;
+    r.offsetAt = r.source && !r.rail && !r.underpass && !r.passage ? offsetOf?.(r.source, r.pts, r.width / 2, r.caps) ?? null : null;
+    const { dipAt, offsetAt } = r;
+    r.sagAt = offsetAt ? (e, n) => (dipAt?.(e, n) ?? 0) - offsetAt(e, n) : dipAt; // meters below ground, if any
+    if (offsetAt && !dipAt && !r.pts.some((p) => offsetAt(...p) < 0)) r.sagAt = null;
+  }
   const crossing = new LineIndex(); // whatever may pass over a tunnel's mouth
   for (const r of items) if (!r.bridge && !r.sagAt && !r.underpass && !r.passage) crossing.add(r.pts, r);
   const inner = coverCrossings(items, plan.portals, crossing);
@@ -366,16 +394,25 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     trenches.add(r.covers ? cutLine(r.pts, c0, c1 || Infinity) : r.pts, r.width, floor, r.sagAt, mouths, closed);
     if (r.sagAt) [r.pts[0], r.pts[r.pts.length - 1]].forEach((p, i) => !ends[i] && r.sagAt(...p) > 0.1 && trenches.addEnd(p, r.width));
   }
-  /** Height of the road that a line joins at p (null = none); one that only passes a road in a trench stays up, one beside an embankment down. */
+  const beyondEdge = 12; // meters that a road and its walls may reach across the tile's edge
+  const ours = new Set(groundLines);
+  for (const l of trenches.empty ? [] : network.ground) {
+    if (l.rail || ours.has(l) || !l.pts.some((p) => inland(p) > -beyondEdge)) continue;
+    const [dip, off] = [slopeAlong(l, plan.sag), offsetOf?.(l)];
+    if (!dip && !off) continue;
+    const sag = (e, n) => (dip?.(e, n) ?? 0) - (off?.(e, n) ?? 0);
+    trenches.addForeign(l.pts, l.width, (e, n) => wideAt(e, n) - sag(e, n), sag);
+  }
+  /** Height of the road that a line joins at p (null = none); one that only passes a road in a trench stays up, one in a trench or beside an embankment down. */
   const pinFor = (r, p) => {
     if (r.rail) return null;
-    const own = heightAt(p[0], p[1]) + (raiseOf(r)?.(p[0], p[1]) ?? 0);
+    const own = heightAt(p[0], p[1]) + (raiseOf(r)?.(p[0], p[1]) ?? 0) + (r.offsetAt?.(p[0], p[1]) ?? 0);
     const joins = (s, across, along) => Math.hypot(across, along) < 0.3 || Math.hypot(across, along - s.len) < 0.3;
     const over = new Set();
     profiled.near(p, 8, (s, across, along) => {
-      if (over.has(s.data) || (!s.data.sagAt && !s.data.raised)) return;
+      if (over.has(s.data) || (!s.data.sagAt && !s.data.raised && !r.dipAt)) return;
       const above = s.data.exactY(p[0], p[1]) - own;
-      if (s.data.sagAt ? above < -1.5 : above > 1.5) over.add(s.data);
+      if ((s.data.sagAt && above < -1.5) || ((r.dipAt || !s.data.sagAt) && above > 1.5)) over.add(s.data);
     });
     if (over.size) profiled.near(p, 8, (s, across, along) => joins(s, across, along) && over.delete(s.data));
     return surfaceUnder(p, profiled, over);
@@ -412,7 +449,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     const pts = densify(r.pts, 6);
     const hangs = !bridge && !r.sagAt && !trenches.empty && trenches.touches(pts, width / 2);
     const mesh = hangs ? cutRoads : roads;
-    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, (p) => landingAt.get(`${p}`) ?? pinFor(r, p), raiseOf(r), { ends: r.caps.map((c) => !c), halfW: r.fullWidth / 2 });
+    const ground = bridge ? null : roadProfile(r.pts, heightAt, width / 2, lift, (p) => landingAt.get(`${p}`) ?? pinFor(r, p), raiseOf(r), { ends: r.caps.map((c) => !c), halfW: r.fullWidth / 2 }, r.offsetAt);
     const yAt = bridge ? r.deck.deckAt : ground.at;
     r.yAt = yAt;
     if (ground) r.exactY = ground.exact;
@@ -1085,7 +1122,7 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
 
 const STILL_WATER = new Set(['lake', 'ocean', 'pond', 'dock']);
 
-/** Water polygons in tile units, uncut (they reach into the buffer): [{ rings, still }]. */
+/** Water polygons in tile units, uncut (they reach into the buffer): [{ rings, still, sea }]. */
 function waterRings(tile) {
   const l = tile?.layers.water;
   const out = [];
@@ -1097,7 +1134,7 @@ function waterRings(tile) {
     for (const raw of f.loadGeometry()) {
       let area = 0;
       for (let a = 0, b = raw.length - 1; a < raw.length; b = a++) area += (raw[b].x - raw[a].x) * (raw[b].y + raw[a].y);
-      if (area > 0) out.push({ rings: [raw], still: STILL_WATER.has(cls) });
+      if (area > 0) out.push({ rings: [raw], still: STILL_WATER.has(cls), sea: cls === 'ocean' });
       else out[out.length - 1]?.rings.push(raw);
     }
   }
@@ -1197,7 +1234,7 @@ function cutLine(pts, from, to) {
 /**
  * Opens walls and other obstacles (stride 6) where the middle of a road (surfaces, stride 8) runs through
  * them, up to headroom: whatever the map says, a mapped road is passable. Dead ends may stop at a wall,
- * and so does a road more than `drop` above a wall's foot.
+ * and so does a road more than `drop` above a wall's foot, unless only its parapet sticks out.
  */
 function clearRoads(walls, roads, drop = Infinity) {
   const index = new LineIndex();
@@ -1214,6 +1251,7 @@ function clearRoads(walls, roads, drop = Infinity) {
     const [ax, az, bx, bz, bottom, top] = walls.slice(i, i + 6);
     const [dx, dz] = [bx - ax, bz - az];
     const len = Math.hypot(dx, dz);
+    const at = (t) => [ax + dx * t, az + dz * t];
     const open = [];
     let over = bottom;
     const seen = new Set();
@@ -1229,14 +1267,16 @@ function clearRoads(walls, roads, drop = Infinity) {
         const v = (wx * dz - wz * dx) / (len * cross); // along the road
         if (v < -0.05 || v > seg.len + 0.05 || u < -CORNER || u > len + CORNER) return; // may be right at a bend
         const y = seg.data.ya + ((seg.data.yb - seg.data.ya) * v) / seg.len;
-        if (y > top - 0.2 || y + 1.2 < bottom || y - bottom > drop) return;
+        const parapet = y - bottom > drop && top - y < 1.3; // of a road below this one
+        if (y > top - 0.2 || y + 1.2 < bottom || (y - bottom > drop && !parapet)) return;
         if ((v < 1.5 && ends.get(key(...seg.a)) < 2) || (v > seg.len - 1.5 && ends.get(key(...seg.b)) < 2)) return;
         const half = Math.min(20, ROAD_CLEAR / Math.abs(cross));
-        open.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len)]);
+        const gap = [Math.max(0, (u - half) / len), Math.min(1, (u + half) / len)];
+        open.push(gap);
+        if (parapet && gap[1] > gap[0]) out.push(...at(gap[0]), ...at(gap[1]), bottom, y - 0.3);
         over = Math.max(over, y + PASSAGE_H);
       });
     }
-    const at = (t) => [ax + dx * t, az + dz * t];
     for (const [t0, t1] of open.length ? gaps(open) : [[0, 1]]) out.push(...at(t0), ...at(t1), bottom, top);
     if (open.length && top > over) out.push(ax, az, bx, bz, over, top);
   }

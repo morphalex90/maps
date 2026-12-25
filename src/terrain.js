@@ -7,6 +7,8 @@ const DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}
 const SKIRT = 15; // meters: vertical strip on tile edges hides cracks between neighbouring heightmaps
 
 const MARGIN = 8; // extra samples around the tile (≈ 50 m): bridges and buildings crossing its edge
+const NO_DATA = -12000; // meters: deeper than any sea
+const MIN_ZOOM = 8; // coarsest level worth filling holes from
 const KEEP = 24; // decoded heightmaps kept per worker (each tile also needs its eight neighbours)
 const decoded = new Map(); // "z/x/y" -> Promise<Float32Array(N*N) of meters (row 0 = north edge) | null>
 
@@ -35,14 +37,32 @@ async function decodePixels(key) {
     bmp.close();
     const px = g.getImageData(0, 0, N, N).data;
     const hm = new Float32Array(N * N);
+    const holes = [];
     for (let i = 0; i < N * N; i++) {
       // Terrarium: height = R*256 + G + B/256 - 32768. Clamp the sea floor to sea level.
-      hm[i] = Math.max(0, px[i * 4] * 256 + px[i * 4 + 1] + px[i * 4 + 2] / 256 - 32768);
+      const h = px[i * 4] * 256 + px[i * 4 + 1] + px[i * 4 + 2] / 256 - 32768;
+      if (h < NO_DATA) holes.push(i);
+      hm[i] = Math.max(0, h);
     }
-    return hm;
+    return holes.length ? await fillHoles(hm, holes, N, +z, +x, +y) : hm;
   } catch {
     return null;
   }
+}
+
+/** Fills pixels without data (some tiles have nothing else) from the next coarser zoom level. Null if that has none either. */
+async function fillHoles(hm, holes, N, z, x, y) {
+  const coarse = z > MIN_ZOOM ? await fetchPixels(z - 1, x >> 1, y >> 1) : null;
+  if (coarse?.length !== hm.length) return holes.length < hm.length ? hm : null;
+  for (const i of holes) {
+    const u = Math.min(N - 1, Math.max(0, ((x & 1) * N + (i % N) + 0.5) / 2 - 0.5));
+    const v = Math.min(N - 1, Math.max(0, ((y & 1) * N + Math.floor(i / N) + 0.5) / 2 - 0.5));
+    const [a, b] = [Math.min(N - 2, Math.floor(u)), Math.min(N - 2, Math.floor(v))];
+    const [fu, fv] = [u - a, v - b];
+    const at = (j) => coarse[j * N + a] * (1 - fu) + coarse[j * N + a + 1] * fu;
+    hm[i] = at(b) * (1 - fv) + at(b + 1) * fv;
+  }
+  return hm;
 }
 
 /**
@@ -119,7 +139,8 @@ const BIG = 200; // samples of open water that give a lake its level
 
 /**
  * Levels the water in the heightmap: elevation data blurs shores, so water drawn on it would climb
- * the banks. polys: [{ rings: [[{ x, y }]], still }] in tile units (0..extent), `still` = lake or sea.
+ * the banks. polys: [{ rings: [[{ x, y }]], still }] in tile units (0..extent), `still` = lake or sea,
+ * `sea` = that one, at height 0.
  * Rivers take the lowest height nearby. Every step looks at most 4 samples away: that much of the
  * neighbours' water is in the tile, so both sides of a tile edge agree.
  * Changes heights.grid / wide and returns { surface, bed }: `wide` samples of the water surface, and
@@ -132,7 +153,7 @@ export function levelWater(heights, polys, extent) {
   const unit = extent / (N - 1);
   const wet = new Uint8Array(W * W);
   const flat = new Float32Array(W * W).fill(NaN);
-  for (const { rings, still } of polys) {
+  for (const { rings, still, sea } of polys) {
     const own = [];
     for (let j = 0; j < W; j++) {
       const y = (j - MARGIN) * unit + 0.01; // never exactly on a vertex
@@ -148,8 +169,13 @@ export function levelWater(heights, polys, extent) {
       }
     }
     for (const k of own) wet[k] = 1;
-    if (still && own.length > BIG) {
-      const level = own.map((k) => wide[k]).sort((a, b) => a - b)[own.length >> 1];
+    if (sea) for (const k of own) flat[k] = 0;
+    else if (still && own.length > BIG) {
+      const sorted = own.map((k) => wide[k]).sort((a, b) => a - b);
+      const level = sorted[own.length >> 1];
+      // One that goes on into the next tile isn't all known here: the other tile only finds the same level if it's a clear one.
+      const cut = own.some((k) => [k % W, Math.floor(k / W)].some((i) => i <= MARGIN || i >= W - 1 - MARGIN));
+      if (cut && sorted.filter((h) => Math.abs(h - level) < 0.3).length < own.length / 3) continue;
       for (const k of own) flat[k] = level;
     }
   }
