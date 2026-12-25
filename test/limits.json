@@ -159,6 +159,26 @@
     "steepDecks": 0,
     "lowBridges": 0
   },
+  "dijon": {
+    "blocked": 0,
+    "houseOnStreet": 23,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "lille": {
+    "blocked": 0,
+    "houseOnStreet": 9,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
   "lyon": {
     "blocked": 0,
     "groundSteps": 0,

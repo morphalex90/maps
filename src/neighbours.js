@@ -40,8 +40,7 @@ export const tunnelId = (raw) => [raw[0], raw[raw.length - 1]].map((q) => `${q.x
 
 /**
  * Short "tunnels" with nothing but bridges above them: streets that stay on the ground while the bridge
- * climbs over them. Railways can't climb that much, so below them only those marked as underground count: the
- * rest is dug in. Set of tunnelIds. Only those well inside the tile, so no neighbour needs to know.
+ * climbs over them, or dips below it where the bridge can't (see sinkCrossings). Set of tunnelIds. Only those well inside the tile, so no neighbour needs to know.
  */
 export function openTunnels(tile) {
   let out = open.get(tile);
@@ -68,7 +67,7 @@ export function openTunnels(tile) {
     for (let i = 1; i < raw.length; i++) length += Math.hypot(raw[i].x - raw[i - 1].x, raw[i].y - raw[i - 1].y);
     if (length > max || raw.some((q) => q.x <= 0 || q.y <= 0 || q.x >= E || q.y >= E)) continue;
     const crossing = above.filter(([, line]) => crosses(raw, line));
-    if (crossing.length && crossing.every(([type]) => type.bridge && (layered || !type.rail))) out.add(tunnelId(raw));
+    if (crossing.length && crossing.every(([type]) => type.bridge)) out.add(tunnelId(raw));
   }
   return out;
 }

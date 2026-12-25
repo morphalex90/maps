@@ -37,6 +37,12 @@ export const CASES = [
   ] },
   { name: 'torino-sud', at: [45.023, 7.65] }, // a hole in the elevation data
   { name: 'livorno', at: [43.55, 10.31] }, // harbour and moats across a tile edge
+  { name: 'dijon', at: [47.322, 5.041], drives: [
+    { line: [889, 971, 937, 962] }, // dips under two railway bridges
+  ] },
+  { name: 'lille', at: [50.637, 3.063], drives: [
+    { line: [175.4, -279, 175.8, -285.7], low: true, y: 26.2 }, // a ramp beside a deeper tunnel
+  ] },
   { name: 'lyon', at: [45.764, 4.8357], drives: [
     { line: [-706, -1037, -608, -1026], low: true, y: 182.4 }, // Tunnel de la Croix-Rousse, far below the hill
     { line: [-192, -983, -80, -972], low: true, y: 183.6 }, // across a tile edge underground

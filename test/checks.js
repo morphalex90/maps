@@ -116,7 +116,8 @@ export function measureWorld() {
         const [x, z, y] = [(s.ax + s.bx) / 2, (s.az + s.bz) / 2, (s.data.ya + s.data.yb) / 2];
         const below = world.groundAt(x, z, y) - y;
         const above = world.groundAt(x, z) - world.heightAt(x, z);
-        if (Math.abs(below) > 0.3 || above < -1) add(Math.abs(below), `${at(x, z)} floor off by ${below.toFixed(1)} m, ground above by ${above.toFixed(1)} m`);
+        const falls = above < -1 && world.groundAt(x, z) < y + 4; // else on another street, which lies in a trench above it
+        if (Math.abs(below) > 0.3 || falls) add(Math.abs(below), `${at(x, z)} floor off by ${below.toFixed(1)} m, ground above by ${above.toFixed(1)} m`);
       }
     }
   });

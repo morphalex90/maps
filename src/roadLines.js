@@ -12,7 +12,7 @@ export const TUNNEL_H = 4.5; // meters from a tunnel's road surface to its ceili
 
 /**
  * What a `transportation` line is, or null when nothing is drawn for it. Car tunnels are kept, whether
- * they run below ground or through a building; everything else underground is not.
+ * they run below ground or through a building; everything else underground is not, nor are the levels of a car park.
  */
 export function classifyLine({ class: cls, subclass, brunnel, ramp, layer, service, indoor }) {
   const rail = cls === 'rail' || (cls === 'transit' && subclass !== 'subway');
@@ -21,6 +21,7 @@ export function classifyLine({ class: cls, subclass, brunnel, ramp, layer, servi
   let width = rail ? 3.4 : cls === 'pier' ? 3 : foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
   if (!width || indoor || (tunnel && rail) || (foot && layer < 0)) return null;
   const aisle = cls === 'service' && service === 'parking_aisle';
+  if (aisle && layer && brunnel !== 'bridge') return null; // car parks with several levels: they'd all lie on top of each other
   if (aisle) width = 5;
   else if (ramp) width *= 0.7;
   return { width, rail, foot, tunnel, aisle, bridge: brunnel === 'bridge', kind: rail ? 'rail' : foot ? 'foot' : 'road' };

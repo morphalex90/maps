@@ -12,6 +12,7 @@ const GRADES = [0.08, 0.11, 0.15]; // ramps, steeper where there is no room
 const MAX_GRADE = 0.2; // of a tunnel between mouths at different heights
 const MARGIN = 0.3; // kerb between the carriageway and the trench wall
 const OVERLAP = 7; // meters between the middles of two branches
+const BESIDE = 4; // the same of two tubes of a tunnel
 const PARAPET = 0.9;
 const SUNK = 0.02; // meters below ground from which a road needs a trench
 
@@ -36,7 +37,11 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf, 
     });
   }
 
-  for (const group of connected(tunnels)) {
+  for (const groups of sideBySide(connected(tunnels))) if (groups.length < 2 || !solve(groups.flat())) for (const group of groups) solve(group);
+  return plan;
+
+  /** Plans tunnels that depend on each other; false when there is no way. */
+  function solve(group) {
     const touched = new Set();
     const nodes = new Map(); // vertex id -> node { p, near: [[node, distance]] }
     const all = [];
@@ -66,7 +71,7 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf, 
     const through = new Set(group.flatMap((t) => t.keys.slice(1, -1)));
     const mouths = [...nodes].filter(([k]) => links.has(k) && !through.has(k));
     for (const [k, v] of mouths) Object.assign(v, { mouth: true, ground: streetAt(k) ?? v.ground });
-    if (touched.size > 2 || mouths.length < 2 || [...nodes].some(([k, v]) => v.near.length === 1 && !v.mouth && edge.has(k))) continue;
+    if (touched.size > 2 || mouths.length < 2 || [...nodes].some(([k, v]) => v.near.length === 1 && !v.mouth && edge.has(k))) return false;
 
     // Straight from mouth to mouth, but always covered, and deeper on lower layers.
     relax(all);
@@ -76,7 +81,7 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf, 
       if (layer > 1) for (const v of line) v.want = Math.min(v.want, v.ground - DEPTH - Math.min((layer - 1) * LEVEL, Math.max(0, away.get(v) - 10) * 0.06));
     }
     const grade = Math.max(GRADES[0], 1.05 * Math.max(...all.flatMap((v) => v.near.map(([o, d]) => (d < 1 ? 0 : Math.abs(o.line - v.line) / d)))));
-    if (grade > MAX_GRADE) continue;
+    if (grade > MAX_GRADE) return false;
     const closed = all.filter((v) => v.near.length === 1 && !v.mouth);
     // Where branches overlap beside a fork they lie at the same height.
     lines.forEach(({ line, layer }, i) => {
@@ -87,16 +92,16 @@ export function planTunnels({ tunnels, ground, level, edge }, heightAt, tileOf, 
     });
     const y = spread(all, (v) => v.want, grade);
     const from = new Map(mouths.map(([k, v]) => [k, v.ground - y.get(v)]));
-    if (Math.max(...from.values()) > MAX_DEPTH) continue;
+    if (Math.max(...from.values()) > MAX_DEPTH) return false;
 
     const ramps = GRADES.map((g) => ramp(from, g, new Set(touched))).find((r) => r);
-    if (!ramps) continue;
+    if (!ramps) return false;
     for (const [k, v] of ramps) if (v[0] > (plan.sag.get(k)?.[0] ?? 0)) plan.sag.set(k, v);
     for (const [, v] of mouths) plan.portals.set(`${v.p}`, y.get(v));
     for (const v of closed) plan.closed.add(`${v.p}`);
     for (const { t, line } of lines) plan.tunnels.set(t, profileSampler(line.map((v) => v.p), line.map((v) => y.get(v)), 0));
+    return true;
   }
-  return plan;
 
   /** Depths along the roads from a tunnel's mouths, or null if something that must stay level is in the way. */
   function ramp(from, grade, touched) {
@@ -194,6 +199,24 @@ function connected(lines) {
     groups.push([...group]);
   }
   return groups;
+}
+
+/** Puts groups together whose tunnels run beside each other on the same layer, closer than they are wide: tubes of one tunnel, that have to be at the same height. */
+function sideBySide(groups) {
+  const course = groups.map((g) => g.map((t) => ({ layer: t.layer ?? -1, pts: densify(t.pts, 5) })));
+  const beside = (a, b) => a.some((s) => b.some((t) => {
+    if (s.layer !== t.layer) return false;
+    let n = 0;
+    for (const p of s.pts) if (t.pts.some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < BESIDE)) n++;
+    return n > 4; // else they cross
+  }));
+  const out = [];
+  groups.forEach((group, i) => {
+    const joined = out.filter((o) => o.some((j) => beside(course[i], course[j])));
+    for (const o of joined) out.splice(out.indexOf(o), 1);
+    out.push([...joined.flat(), i]);
+  });
+  return out.map((o) => o.map((i) => groups[i]));
 }
 
 const cross = (a, b, p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);

@@ -28,7 +28,7 @@ so you can drive indefinitely.
 Terrain comes from the public [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium
 PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and the car are draped on it.
 
-- `src/world.js` – tile streaming, chunk meshes, collision + street-name lookup across tiles
+- `src/world.js` – tile streaming, chunk meshes, the surface the car drives on (overlapping streets fade into each other), collision + street-name lookup across tiles
 - `src/tileWorker.js` – decodes a tile, clips to tile edges, builds meshes, signs, labels, minimap image
 - `src/solids.js` – buildings as solid bodies: which one is at a point, and how high its roof is there. Walls stop the car at
   any height, roofs can be landed and driven on, raised parts and archways can be passed below

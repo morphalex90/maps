@@ -17,6 +17,9 @@ const UNLOAD_DIST = 1500; // drop tiles farther than this
 const WORKERS = Math.min(4, Math.max(2, (navigator.hardwareConcurrency ?? 4) >> 1));
 const START_DIST = 150; // tiles within this many meters of the origin are needed before driving off
 
+const LANE_BLEND = 1.2; // meters inside a road's edge over which it takes over from a lower one
+const REACH_BLEND = 0.6; // the same below the height out of reach for the car
+const BEND_BLEND = 1.5; // meters by which another stretch of a line may be farther away and still count, on the inside of a bend
 const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
 const ORDER = { ground: -4, terrain: -3, areas: -2, waters: -1 }; // of drawing; everything else after them
 const JOINT = 1; // meters by which two lines may differ in height near their common end
@@ -26,6 +29,24 @@ const PASSAGE_H = 4.2; // headroom of streets through buildings (as in tileWorke
 const PASSAGE_CLEAR = 1.7; // half the width kept free along a street that only cuts a building's corner
 const HIGH_DECK = 4; // meters above the ground from which a bridge is clear of everything standing there
 const TRENCH = 1; // meters below the terrain from which a road lies in a trench
+
+/** Height of overlapping roads (see streetAt): the highest one, fading into the next below it towards its edges and past its end. */
+function surfaceOf(lanes, currentY) {
+  if (lanes.length === 1) return lanes[0].y;
+  lanes.sort((a, b) => b.y - a.y);
+  // Where one ends well above the others the car stays on it.
+  const going = lanes.find((v) => v.past === 1);
+  let left = 1;
+  let [sum, weight] = [0, 0];
+  for (const { y, inside, past } of lanes) {
+    if (weight && y < Math.min(lanes[0].y, currentY) - STEP_UP) break; // passes below
+    const w = left * inside * (going && y > going.y + JOINT ? 1 : past);
+    sum += w * y;
+    weight += w;
+    left = Math.max(1e-6, left - w);
+  }
+  return sum / weight;
+}
 
 export class World {
   labels = [];
@@ -272,7 +293,8 @@ export class World {
    * Surface the car drives on: a road's smoothed surface (else the terrain), or a bridge deck when
    * the car is on (or just below) it. currentY lets the car pass under bridges instead of popping
    * up onto them. Continuous: past its edge a road eases into the terrain over EDGE_BLEND meters,
-   * and overlapping roads take the highest, so the car never meets a step between surfaces.
+   * and among overlapping roads the highest counts, but it takes over gradually from its edge, so the car
+   * never meets a step between surfaces.
    * Roofs carry a car that comes from above; without currentY they don't count.
    */
   groundAt(x, z, currentY = Infinity) {
@@ -290,31 +312,29 @@ export class World {
   /** groundAt without the roofs. */
   streetAt(x, z, currentY = Infinity) {
     const terrain = this.heightAt(x, z);
-    let road = -Infinity;
-    let past = -Infinity; // the same for lines that end before this spot: the one going on from there counts
-    let roof = false; // on the ground above a tunnel
+    const lanes = []; // every road here: { y, inside: how far from its edges and from being out of reach (0..1), past: the same from the end it has passed }
+    let roof = -Infinity; // on the ground above a tunnel: the height of its ceiling
     let edge = -Infinity; // on the shoulder of a road: only counts off every road
+    const inside = (d, halfW, y) => Math.max(1e-4, Math.min(1, (halfW - d) / LANE_BLEND, (currentY + STEP_UP - y) / REACH_BLEND));
+    const past = (beyond) => (beyond ? Math.max(1e-4, 1 - beyond / LANE_BLEND) : 1);
     this.#decksAt('surfaceGrid', x, z, (deck, d, halfW, id, beyond) => {
       if (d > halfW + EDGE_BLEND) return;
       if (id < 0 && currentY > terrain - 2) {
-        roof = true;
+        roof = Math.max(roof, deck + TUNNEL_H);
         return;
       }
       const t = Math.max(0, d - halfW) / EDGE_BLEND;
       const y = deck + (terrain - deck) * t;
-      if (y > currentY + 1.2) return;
+      if (y > currentY + STEP_UP) return;
       if (t > 0) edge = Math.max(edge, y);
-      else if (beyond) past = Math.max(past, y);
-      else road = Math.max(road, y);
+      else lanes.push({ y, inside: inside(d, halfW, y), past: past(beyond) });
     });
     this.#decksAt('bridgeGrid', x, z, (deck, d, halfW, id, beyond) => {
-      if (d > halfW || deck > currentY + 1.2) return; // may lie in a cutting
-      if (beyond) past = Math.max(past, deck);
-      else road = Math.max(road, deck);
+      if (d > halfW || deck > currentY + STEP_UP) return; // may lie in a cutting
+      lanes.push({ y: deck, inside: inside(d, halfW, deck), past: past(beyond) });
     });
-    if (road === -Infinity || past > road + JOINT) road = Math.max(road, past);
-    if (road === -Infinity) road = edge;
-    if (roof && road < terrain - TRENCH) return terrain; // not down the ramp in front of its mouth
+    const road = lanes.length ? surfaceOf(lanes, currentY) : edge;
+    if (road < Math.min(roof, terrain - TRENCH, currentY - TRENCH)) return terrain; // not down the ramp in front of its mouth
     return road > -Infinity ? road : terrain;
   }
 
@@ -329,26 +349,39 @@ export class World {
 
   /**
    * Every deck line (bridge or road) near x/z: fn(height there, distance, halfWidth, id,
-   * is it past the end of its nearest segment?, the nearest point [x, z] on it). Each line
+   * meters past the end of its nearest segment, the nearest point [x, z] on it). Each line
    * reports only its nearest segment: a neighbouring segment's clamped end must not count, or the
    * next vertex's height would apply up to halfW before it (a step at every vertex on a slope).
    */
   #decksAt(grid, x, z, fn) {
     for (const c of this.chunks.values()) {
-      const near = new Map(); // line id -> [distance, height, halfW]
+      const near = new Map(); // line id -> its segments: [distance, height, halfW, meters past its end, nearest point, segment]
       c[grid]?.query(x, z, 12, (seg) => {
         const { ya, yb, halfW, id } = seg.data;
+        const all = near.get(id);
+        if (all?.some((v) => v[5] === seg)) return; // found in several cells
         const dx = seg.bx - seg.ax;
         const dz = seg.bz - seg.az;
         const len2 = dx * dx + dz * dz;
         const along = len2 > 0 ? ((x - seg.ax) * dx + (z - seg.az) * dz) / len2 : 0;
         const t = Math.max(0, Math.min(1, along));
         const foot = [seg.ax + dx * t, seg.az + dz * t];
-        const d = Math.hypot(x - foot[0], z - foot[1]);
-        const prev = near.get(id);
-        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW, id, along !== t, foot]);
+        const stretch = [Math.hypot(x - foot[0], z - foot[1]), ya + (yb - ya) * t, halfW, Math.abs(along - t) * Math.sqrt(len2), foot, seg];
+        if (all) all.push(stretch);
+        else near.set(id, [stretch]);
       });
-      for (const [d, y, halfW, id, beyond, foot] of near.values()) fn(y, d, halfW, id, beyond, foot);
+      for (const [id, all] of near) {
+        let best = all[0];
+        for (const v of all) if (v[0] < best[0]) best = v;
+        const [d, y, halfW, beyond, foot] = best;
+        // On the inside of a bend two stretches are equally near: from one to the other the height changes gradually.
+        let [sum, weight] = [y, 1];
+        for (const v of all) {
+          const w = v === best ? 0 : Math.min(1 - (v[0] - d) / BEND_BLEND, 1 - v[3]);
+          if (w > 0 && Math.abs(v[1] - y) < STEP_UP) [sum, weight] = [sum + w * v[1], weight + w];
+        }
+        fn(sum / weight, d, halfW, id, beyond, foot);
+      }
     }
   }
 
