@@ -47,6 +47,7 @@ const REACH = 2; // cells
 const CORNER = 0.3; // meters past a building's corner at which the middle of a road still counts as hitting it
 const PASSAGE_H = 4.2; // headroom of archways through buildings
 const ROAD_CLEAR = 1.7; // half the width kept free of obstacles along every road
+const LOW_CLEAR = 1.5; // meters above a road from which something over it isn't in the way of the car
 const PASSAGE_MAX = 250; // meters; longer "tunnels" without a layer run below ground
 const TILE_BUFFER = 64; // tile units of neighbouring tiles' geometry included past the edge
 const AREA_MAX_EDGE = 12; // split area triangles so they follow terrain
@@ -1233,8 +1234,8 @@ function cutLine(pts, from, to) {
 
 /**
  * Opens walls and other obstacles (stride 6) where the middle of a road (surfaces, stride 8) runs through
- * them, up to headroom: whatever the map says, a mapped road is passable. Dead ends may stop at a wall,
- * and so does a road more than `drop` above a wall's foot, unless only its parapet sticks out.
+ * them, up to headroom: whatever the map says, a mapped road is passable. Dead ends may stop at a wall.
+ * Below a road more than `drop` above a wall's foot the wall stays: it belongs to a road further down.
  */
 function clearRoads(walls, roads, drop = Infinity) {
   const index = new LineIndex();
@@ -1267,8 +1268,8 @@ function clearRoads(walls, roads, drop = Infinity) {
         const v = (wx * dz - wz * dx) / (len * cross); // along the road
         if (v < -0.05 || v > seg.len + 0.05 || u < -CORNER || u > len + CORNER) return; // may be right at a bend
         const y = seg.data.ya + ((seg.data.yb - seg.data.ya) * v) / seg.len;
-        const parapet = y - bottom > drop && top - y < 1.3; // of a road below this one
-        if (y > top - 0.2 || y + 1.2 < bottom || (y - bottom > drop && !parapet)) return;
+        const parapet = y - bottom > drop; // of a road below this one
+        if (y > top - 0.2 || y + LOW_CLEAR < bottom) return;
         if ((v < 1.5 && ends.get(key(...seg.a)) < 2) || (v > seg.len - 1.5 && ends.get(key(...seg.b)) < 2)) return;
         const half = Math.min(20, ROAD_CLEAR / Math.abs(cross));
         const gap = [Math.max(0, (u - half) / len), Math.min(1, (u + half) / len)];

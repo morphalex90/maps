@@ -397,6 +397,24 @@ function fillSags(edges) {
   }
 }
 
+/** Ways drawn on the same course from one node to another, as a tram's along a street, lie on one deck: the highest of theirs. */
+function shareDecks(edges) {
+  for (const e of edges) {
+    for (const o of e.a.edges) {
+      if (o === e || o.deck.length !== e.deck.length || Math.abs(o.L - e.L) > 0.5) continue;
+      const back = o.a !== e.a;
+      const last = e.deck.length - 1;
+      const [p, q] = [e.pts[last >> 1], o.pts[back ? last - (last >> 1) : last >> 1]];
+      if ((back ? o.a : o.b) !== e.b || Math.hypot(p[0] - q[0], p[1] - q[1]) > 1) continue;
+      for (let i = 0; i <= last; i++) {
+        const k = back ? last - i : i;
+        const y = Math.max(e.deck[i] - e.lift, o.deck[k] - o.lift);
+        [e.deck[i], o.deck[k]] = [y + e.lift, y + o.lift];
+      }
+    }
+  }
+}
+
 /**
  * Deck heights for all bridges of a tile. OSM splits viaducts into many ways, so heights are solved
  * on the graph of connected bridge ways: only ends that meet a ground road (or lead nowhere) come
@@ -589,6 +607,7 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raise
   }
   cutCrests(edges);
   fillSags(edges);
+  shareDecks(edges);
   for (const l of lines) {
     const join = (key) => l.parts.flatMap((e, i) => (i ? e[key].slice(1) : e[key]));
     const [pts, deck, raw] = [join('pts'), join('deck'), join('raw')];

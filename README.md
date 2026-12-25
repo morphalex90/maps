@@ -41,7 +41,7 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
   terrain, walls (planned together with the four neighbouring tiles; tunnels spanning three or more tiles are left out)
 - `src/neighbours.js` – decoded neighbouring tiles, shared by the two above
 - `src/roadLines.js` – which road lines are drawn and how wide, clipping to the tile
-- `src/terrain.js` – heightmap decoding, holes filled from coarser zooms, stitching to neighbouring tiles, height sampling, terrain mesh
+- `src/terrain.js` – heightmap decoding, holes filled from coarser zooms, ditches along whole degrees levelled, stitching to neighbouring tiles, height sampling, terrain mesh
 - `src/buildingStyle.js` – infers building style (glass tower, shop, industrial, civic, house, landmark…) from height,
   footprint, POIs, land use and region; pitched roofs for rectilinear and convex footprints
 - `src/facades.js` – procedural façade textures

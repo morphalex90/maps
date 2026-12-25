@@ -21,7 +21,7 @@ export function classifyLine({ class: cls, subclass, brunnel, ramp, layer, servi
   let width = rail ? 3.4 : cls === 'pier' ? 3 : foot ? PATH_WIDTH[subclass] : ROAD_WIDTH[cls];
   if (!width || indoor || (tunnel && rail) || (foot && layer < 0)) return null;
   const aisle = cls === 'service' && service === 'parking_aisle';
-  if (aisle && layer && brunnel !== 'bridge') return null; // car parks with several levels: they'd all lie on top of each other
+  if (aisle && layer) return null; // car parks with several levels: they'd all lie on top of each other
   if (aisle) width = 5;
   else if (ramp) width *= 0.7;
   return { width, rail, foot, tunnel, aisle, bridge: brunnel === 'bridge', kind: rail ? 'rail' : foot ? 'foot' : 'road' };
@@ -29,10 +29,10 @@ export function classifyLine({ class: cls, subclass, brunnel, ramp, layer, servi
 
 const onEdge = (q, E) => q.x >= 0 && q.y >= 0 && q.x <= E && q.y <= E && (q.x === 0 || q.y === 0 || q.x === E || q.y === E);
 
-/** Line with a vertex added wherever it crosses the tile's edge: { line, crossings: indices }. */
+/** Line with a vertex added wherever it crosses the tile's edge: { line, crossings: indices }, also where it starts or ends on it. */
 export function splitAtEdges(raw, E) {
   const line = [raw[0]];
-  const crossings = [];
+  const crossings = onEdge(raw[0], E) ? [0] : [];
   for (let i = 1; i < raw.length; i++) {
     const [a, b] = [raw[i - 1], raw[i]];
     const cuts = [];
@@ -44,7 +44,7 @@ export function splitAtEdges(raw, E) {
     }
     for (const [, q] of cuts.sort((p, r) => p[0] - r[0])) crossings.push(line.push(q) - 1);
     line.push(b);
-    if (i < raw.length - 1 && onEdge(b, E)) crossings.push(line.length - 1);
+    if (onEdge(b, E)) crossings.push(line.length - 1);
   }
   return { line, crossings };
 }

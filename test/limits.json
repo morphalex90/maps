@@ -179,6 +179,36 @@
     "steepDecks": 0,
     "lowBridges": 0
   },
+  "mainz": {
+    "blocked": 0,
+    "houseOnStreet": 3,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "duesseldorf": {
+    "blocked": 0,
+    "houseOnStreet": 18,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 1
+  },
+  "ulm": {
+    "blocked": 0,
+    "houseOnStreet": 34,
+    "groundSteps": 1,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
   "lyon": {
     "blocked": 0,
     "groundSteps": 0,

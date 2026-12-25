@@ -310,8 +310,10 @@ export function testCollisions({ perKind = 12, fuzz = 60 } = {}) {
     if (!l.bridge) attempt('archwayJump', l.pts[i][0], l.pts[i][1], () => {
       const [x, z, y] = l.pts[i];
       if (world.insideSolid(x, z, y)) return 'the road is inside the building';
+      let ceiling = y + 5; // or higher, where the building itself starts further up
+      for (const c of chunks) c.solids.at(x, z, (q) => q.landable && (ceiling = Math.max(ceiling, q.bottom)));
       launch(x, z, Math.atan2(l.pts[i + 1][0] - x, l.pts[i + 1][1] - z), y + ROAD_LIFT, 0, 12);
-      return run(3, {}, () => (car.position.y > y + 5 && buildingAt([car.position.x, car.position.z]) ? 'went through the ceiling' : notInside()));
+      return run(3, {}, () => (car.position.y > ceiling && buildingAt([car.position.x, car.position.z]) ? 'went through the ceiling' : notInside()));
     });
   }
 

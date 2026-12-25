@@ -43,6 +43,9 @@ export const CASES = [
   { name: 'lille', at: [50.637, 3.063], drives: [
     { line: [175.4, -279, 175.8, -285.7], low: true, y: 26.2 }, // a ramp beside a deeper tunnel
   ] },
+  { name: 'mainz', at: [49.999, 8.273] }, // a ditch in the elevation data along 50° N
+  { name: 'duesseldorf', at: [51.225, 6.776] }, // a bridge that starts right on a tile edge
+  { name: 'ulm', at: [48.398, 9.991] }, // a tram and a road on one bridge
   { name: 'lyon', at: [45.764, 4.8357], drives: [
     { line: [-706, -1037, -608, -1026], low: true, y: 182.4 }, // Tunnel de la Croix-Rousse, far below the hill
     { line: [-192, -983, -80, -972], low: true, y: 183.6 }, // across a tile edge underground

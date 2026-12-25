@@ -2,6 +2,7 @@
 // One 256×256 heightmap per map tile (z14 ≈ 7 m per sample), stitched to its neighbours. Worker-safe (no DOM).
 
 import { cachedFetch } from './cache.js';
+import { lonLatToTile, tileToLonLat } from './tilemath.js';
 
 const DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const SKIRT = 15; // meters: vertical strip on tile edges hides cracks between neighbouring heightmaps
@@ -9,6 +10,7 @@ const SKIRT = 15; // meters: vertical strip on tile edges hides cracks between n
 const MARGIN = 8; // extra samples around the tile (≈ 50 m): bridges and buildings crossing its edge
 const NO_DATA = -12000; // meters: deeper than any sea
 const MIN_ZOOM = 8; // coarsest level worth filling holes from
+const DITCH = 2; // pixels either side of a whole degree that may be too low, see fillDitches
 const KEEP = 24; // decoded heightmaps kept per worker (each tile also needs its eight neighbours)
 const decoded = new Map(); // "z/x/y" -> Promise<Float32Array(N*N) of meters (row 0 = north edge) | null>
 
@@ -44,7 +46,9 @@ async function decodePixels(key) {
       if (h < NO_DATA) holes.push(i);
       hm[i] = Math.max(0, h);
     }
-    return holes.length ? await fillHoles(hm, holes, N, +z, +x, +y) : hm;
+    const filled = holes.length ? await fillHoles(hm, holes, N, +z, +x, +y) : hm;
+    if (filled) fillDitches(filled, N, +z, +x, +y);
+    return filled;
   } catch {
     return null;
   }
@@ -63,6 +67,39 @@ async function fillHoles(hm, holes, N, z, x, y) {
     hm[i] = at(b) * (1 - fv) + at(b + 1) * fv;
   }
   return hm;
+}
+
+/**
+ * Where the pieces the elevation data was made of meet, on some whole degrees, it has ditches: a pixel or two wide, a quarter of the
+ * height deep or more, straight across the country. Levels those that run through a heightmap.
+ */
+function fillDitches(hm, N, z, x, y) {
+  const lines = [];
+  const { lon: west, lat: north } = tileToLonLat(x, y, z);
+  const { lon: east, lat: south } = tileToLonLat(x + 1, y + 1, z);
+  const [padX, padY] = [((east - west) * DITCH) / N, ((north - south) * DITCH) / N]; // it may lie on the next tile's edge
+  for (let lon = Math.ceil(west - padX); lon <= east + padX; lon++) lines.push([Math.floor((lonLatToTile(lon, north, z)[0] - x) * N), 1, N]);
+  for (let lat = Math.ceil(south - padY); lat <= north + padY; lat++) lines.push([Math.floor((lonLatToTile(west, lat, z)[1] - y) * N), N, 1]);
+  for (const [at, across, along] of lines) {
+    const [from, to] = [Math.max(0, at - DITCH), Math.min(N - 1, at + DITCH - 1)];
+    if (from > to) continue;
+    const level = (i, k) => {
+      const [a, b] = [from - 1, to + 1].map((q) => (q < 0 || q >= N ? null : hm[q * across + i * along]));
+      if (a === null || b === null) return a ?? b;
+      return a + ((b - a) * (k - from + 1)) / (to - from + 2);
+    };
+    let low = 0;
+    for (let i = 0; i < N; i++) {
+      for (let k = from; k <= to; k++) {
+        const h = level(i, k);
+        if (h - hm[k * across + i * along] <= Math.max(0.3, h * 0.1)) continue;
+        low++;
+        break;
+      }
+    }
+    if (low < N / 2) continue; // just the lie of the land
+    for (let i = 0; i < N; i++) for (let k = from; k <= to; k++) hm[k * across + i * along] = level(i, k);
+  }
 }
 
 /**
