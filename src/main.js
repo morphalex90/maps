@@ -239,6 +239,8 @@ async function start() {
   const fwd = new THREE.Vector3();
   const camTarget = new THREE.Vector3();
   const lookAt = new THREE.Vector3();
+  const eye = new THREE.Vector3();
+  const toCam = new THREE.Vector3();
   camera.position.set(
     car.position.x - Math.sin(car.heading) * 11,
     car.position.y + 4.5,
@@ -303,6 +305,17 @@ async function start() {
     }
     if (floor < roof) cam.y = Math.max(cam.y, floor + 0.4);
     cam.y = Math.min(cam.y, world.roofAt(cam.x, cam.z, car.position.y) - 0.5);
+    // Nor does it go into buildings: it comes closer, and higher up when there is hardly any room.
+    eye.copy(car.position).setY(car.position.y + 1.2);
+    toCam.copy(cam).sub(eye);
+    const away = toCam.length();
+    toCam.multiplyScalar((away + 0.8) / (away || 1)).add(eye); // a bit further, or the wall fills the view
+    const free = world.viewTo(eye, toCam) * (away + 0.8) - 0.8;
+    if (free < away) {
+      cam.lerpVectors(eye, cam, Math.max(0.05, free / away));
+      toCam.copy(cam).setY(cam.y + Math.max(0, 4.5 - free) * 0.8);
+      cam.lerp(toCam, world.viewTo(cam, toCam) * 0.9);
+    }
     // Look ahead of the car in the chase view, at the car itself when orbiting round it.
     const ahead = 4 * Math.max(0, Math.cos(orbit.yaw)) * Math.min(1, orbit.dist / DEFAULT_DIST);
     lookAt.copy(car.position).addScaledVector(fwd, ahead).setY(car.position.y + 0.9 + 0.6 * Math.max(0, Math.cos(orbit.yaw)));

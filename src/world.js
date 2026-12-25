@@ -392,6 +392,23 @@ export class World {
     return inside;
   }
 
+  /** How far (0..1) one can see from a towards b ({ x, y, z }) before a building is in the way. */
+  viewTo(a, b) {
+    const [dx, dy, dz] = [b.x - a.x, b.y - a.y, b.z - a.z];
+    const steps = Math.ceil(Math.hypot(dx, dy, dz) / 0.4);
+    for (let i = 1; i <= steps; i++) {
+      const [x, y, z] = [a.x + (dx * i) / steps, a.y + (dy * i) / steps, a.z + (dz * i) / steps];
+      let hit = false;
+      this.#solidsAt(x, z, (s) => {
+        if (hit || !s.landable || y < s.bottom || y > s.top) return;
+        const floor = this.#passageAt(x, z, a.y, s);
+        hit = floor === null || y > floor + PASSAGE_H;
+      });
+      if (hit) return (i - 1) / steps;
+    }
+    return 1;
+  }
+
   /** Lowest ceiling above something at height y: a building's underside, a passage or a tunnel. */
   ceilingAt(x, z, y) {
     let ceiling = this.roofAt(x, z, y);
