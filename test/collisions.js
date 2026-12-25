@@ -65,6 +65,54 @@ export function testCollisions({ perKind = 12, fuzz = 60 } = {}) {
       buildings.push({ c, o, bottom: d[o + 2], top: d[o + 3], rings, pitched: d[p] > 0, box: [x0, z0, x1, z1] });
     }
   }
+  /** Distance from x/z to the closest wall standing at height y. */
+  const wallDistance = (x, z, y) => {
+    let best = Infinity;
+    world.query(x, z, 2, (w) => {
+      if (w.data.bottom > y || w.data.top < y) return;
+      const [dx, dz] = [w.bx - w.ax, w.bz - w.az];
+      const t = Math.max(0, Math.min(1, ((x - w.ax) * dx + (z - w.az) * dz) / (dx * dx + dz * dz || 1)));
+      best = Math.min(best, Math.hypot(x - w.ax - dx * t, z - w.az - dz * t));
+    });
+    return best;
+  };
+
+  // Houses open at street level, though no street, track or path runs through them.
+  [counts.hollow, where.hollow, tried.hollow] = [0, [], 0];
+  for (const b of buildings) {
+    const edges = b.rings.flatMap((ring) => ring.map((p, i) => [p, ring[(i + 1) % ring.length]]));
+    const y = Math.max(b.bottom, ...edges.map(([[x, z]]) => world.heightAt(x, z))) + 1;
+    if (b.bottom > world.heightAt(...b.rings[0][0]) + 1.5 || y > b.top - 1) continue;
+    tried.hollow++;
+    const opening = edges.flatMap(([[ax, az], [bx, bz]]) => {
+      const n = Math.floor(Math.hypot(bx - ax, bz - az) / 1.5);
+      return Array.from({ length: n }, (_, i) => [ax + ((bx - ax) * (i + 0.5)) / n, az + ((bz - az) * (i + 0.5)) / n]);
+    }).find(([x, z]) => wallDistance(x, z, y) > 0.3);
+    if (!opening) continue;
+    // Clipping a corner counts too.
+    const longer = edges.map(([[ax, az], [bx, bz]]) => {
+      const len = Math.hypot(bx - ax, bz - az) || 1;
+      const [ex, ez] = [((bx - ax) * 0.4) / len, ((bz - az) * 0.4) / len];
+      return [[ax - ex, az - ez], [bx + ex, bz + ez]];
+    });
+    const side = (a, c, p) => (c[0] - a[0]) * (p[1] - a[1]) - (c[1] - a[1]) * (p[0] - a[0]);
+    const [x0, z0, x1, z1] = b.box;
+    const street = [...world.chunks.values()].some((c) => [c.surfaceGrid, c.bridgeGrid].some((grid) => {
+      let hit = false;
+      grid?.query((x0 + x1) / 2, (z0 + z1) / 2, Math.hypot(x1 - x0, z1 - z0) / 2 + 1, (s) => {
+        // A bit longer: a street can start right behind the wall, at a junction.
+        const len = Math.hypot(s.bx - s.ax, s.bz - s.az) || 1;
+        const [ex, ez] = [((s.bx - s.ax) * 1.5) / len, ((s.bz - s.az) * 1.5) / len];
+        const [p, q] = [[s.ax - ex, s.az - ez], [s.bx + ex, s.bz + ez]];
+        hit ||= longer.some(([a, c]) => side(a, c, p) * side(a, c, q) <= 0 && side(p, q, a) * side(p, q, c) <= 0);
+      });
+      return hit;
+    }));
+    if (street) continue;
+    counts.hollow++;
+    if (where.hollow.length < 12) where.hollow.push(`${opening.map((v) => v.toFixed(1))} open at street level`);
+  }
+
   const edgeDistance = (b, x, z) => {
     let best = Infinity;
     for (const ring of b.rings) {
@@ -255,6 +303,8 @@ export function testCollisions({ perKind = 12, fuzz = 60 } = {}) {
       const [u, v] = [[p[0] - part[k - 1][0], p[1] - part[k - 1][1]], [part[k + 1][0] - p[0], part[k + 1][1] - p[1]]];
       return u[0] * v[0] + u[1] * v[1] > 0.7 * Math.hypot(...u) * Math.hypot(...v);
     });
+    // Some old alleys beside the archway are narrower than the car.
+    if (part.some((p, k) => k && [0.25, 0.5, 0.75, 1].some((t) => wallDistance(...[0, 1, 2].map((j) => part[k - 1][j] + (p[j] - part[k - 1][j]) * t + (j === 2 ? 1 : 0))) < 1))) continue;
     if (part.length < 5 || !straight || buildingAt(part[0]) || buildingAt(part[part.length - 1])) continue;
     attempt(l.bridge ? 'bridgeThroughBuilding' : 'archway', l.pts[i][0], l.pts[i][1], () => follow(part));
     if (!l.bridge) attempt('archwayJump', l.pts[i][0], l.pts[i][1], () => {

@@ -43,6 +43,7 @@ const AEROWAY_WIDTH = { runway: 45, taxiway: 18 };
 const NEAR = 150; // meters: cells of buildings that hint at each other's height
 const SELF_JOIN = 3; // tile units within which a line's end lies on another part of it
 const REACH = 2; // cells
+const CORNER = 0.3; // meters past a building's corner at which the middle of a road still counts as hitting it
 const PASSAGE_H = 4.2; // headroom of archways through buildings
 const ROAD_CLEAR = 1.7; // half the width kept free of obstacles along every road
 const PASSAGE_MAX = 250; // meters; longer "tunnels" without a layer run below ground
@@ -490,7 +491,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     trenches.addWalls(roofs, heightAt, COLORS.kerb, (a, b, bottom, top) => trenchWalls.push(a[0], -a[1], b[0], -b[1], bottom, top), streetAbove);
   }
 
-  /** Stretches [t0, t1, road height] of wall a-b that a passage goes through. */
+  /** Stretches [t0, t1, road height, road, does its middle go through?] of wall a-b that a passage goes through. */
   const archways = (a, b, base = null) => {
     const dx = b[0] - a[0];
     const dy = b[1] - a[1];
@@ -515,7 +516,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
         if (v < 0 || v > seg.len || u + half <= 0 || u - half >= len) return;
         const at = [seg.a[0] + seg.dir[0] * v, seg.a[1] + seg.dir[1] * v];
         const y = road.yAt && !road.underpass ? road.yAt(...at) - road.lift : heightAt(...at);
-        out.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len), y]);
+        out.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len), y, road, u >= -CORNER && u <= len + CORNER]);
       });
     }
     return out;
@@ -742,12 +743,13 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     const arches = new Map(); // wall -> its archways
     let sill = bottom; // of the highest archway: on a slope the street can lie above the building's foot
     if (min < PASSAGE_H) {
-      for (const ring of rings) {
-        ring.forEach((p, i) => {
-          const found = archways(p, ring[(i + 1) % ring.length], bottom).filter((o) => o[2] < eave && o[2] + PASSAGE_H > bottom);
-          if (found.length) arches.set(p, found);
-          for (const o of found) sill = Math.max(sill, o[2]);
-        });
+      const found = rings.flatMap((ring) => ring.map((p, i) => [p, archways(p, ring[(i + 1) % ring.length], bottom).filter((o) => o[2] < eave && o[2] + PASSAGE_H > bottom)]));
+      // A house standing on the edge of a street mapped too wide keeps its corner.
+      const through = new Set(found.flatMap(([, list]) => list.filter((o) => o[4]).map((o) => o[3])));
+      for (const [p, all] of found) {
+        const list = all.filter((o) => through.has(o[3]));
+        if (list.length) arches.set(p, list);
+        for (const o of list) sill = Math.max(sill, o[2]);
       }
     }
     const openings = arches.size ? (a) => arches.get(a) : null;
@@ -1169,7 +1171,7 @@ function clearRoads(walls, roads, drop = Infinity) {
         const [wx, wz] = [seg.a[0] - ax, seg.a[1] - az];
         const u = (wx * seg.dir[1] - wz * seg.dir[0]) / cross; // along the wall
         const v = (wx * dz - wz * dx) / (len * cross); // along the road
-        if (v < -0.05 || v > seg.len + 0.05 || u < 0 || u > len) return; // may be right at a bend
+        if (v < -0.05 || v > seg.len + 0.05 || u < -CORNER || u > len + CORNER) return; // may be right at a bend
         const y = seg.data.ya + ((seg.data.yb - seg.data.ya) * v) / seg.len;
         if (y > top - 0.2 || y + 1.2 < bottom || y - bottom > drop) return;
         if ((v < 1.5 && ends.get(key(...seg.a)) < 2) || (v > seg.len - 1.5 && ends.get(key(...seg.b)) < 2)) return;
