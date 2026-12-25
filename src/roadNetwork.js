@@ -98,6 +98,77 @@ export function fitWidth(road, roadIndex, wallIndex) {
   return width;
 }
 
+const NUDGE = 1.6; // meters a street may move away from a house
+const NUDGE_EASE = 20; // meters along the street over which it does
+
+/**
+ * Moves streets whose edge runs into a house sideways, as far as there is room on the other side: their
+ * width is only a guess. Lines meeting a moved vertex follow. streets = widest first, others = lines that
+ * only follow; isFixed(p) = vertices that have to stay. Changes the `pts` of the lines.
+ */
+export function avoidWalls(streets, others, walls, isFixed) {
+  const moved = new Map(); // vertex -> [dx, dy], once a street has passed through it
+  for (const r of [...streets, ...others]) {
+    const half = r.width / 2 + 0.3;
+    const pts = densify(r.pts, 5);
+    const s = polylineLengths(pts);
+    const vertices = new Set(r.pts.map(String));
+    const normals = pts.map((_, i) => {
+      const [p, q] = [pts[Math.max(0, i - 1)], pts[Math.min(pts.length - 1, i + 1)]];
+      const len = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+      return [-(q[1] - p[1]) / len, (q[0] - p[0]) / len];
+    });
+    // How far each point would like to go to its left.
+    const wish = pts.map((p, i) => {
+      if (!r.nudge) return 0;
+      const free = [Infinity, Infinity]; // to the left, to the right
+      walls.near(p, half + NUDGE, (w, across, along) => {
+        const t = Math.max(0, Math.min(w.len, along));
+        const [dx, dy] = [w.a[0] + w.dir[0] * t - p[0], w.a[1] + w.dir[1] * t - p[1]];
+        const side = dx * normals[i][0] + dy * normals[i][1] > 0 ? 0 : 1;
+        free[side] = Math.min(free[side], Math.hypot(dx, dy));
+      });
+      const [left, right] = free;
+      if (Math.min(left, right) >= half || Math.min(left, right) < 1.5) return 0; // it goes through that one
+      const by = Math.min(NUDGE, half - Math.min(left, right), Math.abs(left - right) / 2);
+      return left < right ? -by : by;
+    });
+    const pins = pts.flatMap((p, i) => {
+      const at = vertices.has(`${p}`) ? moved.get(`${p}`) : null;
+      if (at) return [{ s: s[i], by: at }];
+      return isFixed(p) ? [{ s: s[i], by: [0, 0] }] : [];
+    });
+    if (wish.every((d) => !d) && pins.every(({ by }) => !by[0] && !by[1])) {
+      if (r.nudge) for (const p of r.pts) if (!moved.has(`${p}`)) moved.set(`${p}`, [0, 0]);
+      continue;
+    }
+    const out = pts.map((p, i) => {
+      let [left, right] = [0, 0];
+      wish.forEach((d, j) => {
+        const v = d * Math.max(0, 1 - Math.abs(s[i] - s[j]) / NUDGE_EASE);
+        [left, right] = [Math.max(left, v), Math.min(right, v)];
+      });
+      let own = left + right;
+      const pull = [0, 0];
+      let weight = 0;
+      for (const pin of pins) {
+        const w = Math.max(0, 1 - Math.abs(s[i] - pin.s) / NUDGE_EASE);
+        own *= 1 - w;
+        weight += w;
+        for (const k of [0, 1]) pull[k] += pin.by[k] * w;
+      }
+      return [0, 1].map((k) => normals[i][k] * own + pull[k] / Math.max(1, weight));
+    });
+    if (r.nudge) {
+      pts.forEach((p, i) => {
+        if (vertices.has(`${p}`) && !moved.has(`${p}`)) moved.set(`${p}`, out[i]);
+      });
+    }
+    // The points in between are only kept where they matter.
+    r.pts = pts.flatMap((p, i) => (vertices.has(`${p}`) || out[i][0] || out[i][1] ? [[p[0] + (moved.get(`${p}`) ?? out[i])[0], p[1] + (moved.get(`${p}`) ?? out[i])[1]]] : []));
+  }
+}
+
 /** True when p lies on the carriageway of another road at the same level (its ends don't bulge). */
 export function onOtherRoad(p, road, roadIndex, margin) {
   let hit = false;

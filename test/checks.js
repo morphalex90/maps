@@ -44,6 +44,24 @@ export function measureWorld() {
     }
   });
 
+  // Streets with a house standing on their edge.
+  collect('houseOnStreet', (add) => {
+    for (const [, c] of chunks) {
+      for (const s of segments(c.surfaceGrid)) {
+        if (s.data.id < 0 || s.data.halfW < 3 || s.data.halfW >= 8) continue;
+        let free = s.data.halfW;
+        world.query(s.ax, s.az, s.data.halfW, (w) => {
+          const [dx, dz] = [w.bx - w.ax, w.bz - w.az];
+          const len2 = dx * dx + dz * dz;
+          if (len2 < 4 || w.data.top - w.data.bottom < 4 || w.data.bottom > s.data.ya + 1.2 || w.data.top < s.data.ya + 3.5) return;
+          const t = Math.max(0, Math.min(1, ((s.ax - w.ax) * dx + (s.az - w.az) * dz) / len2));
+          free = Math.min(free, Math.hypot(s.ax - w.ax - dx * t, s.az - w.az - dz * t));
+        });
+        if (free < s.data.halfW - 0.1) add(s.data.halfW - free, `${at(s.ax, s.az)} ${(s.data.halfW - free).toFixed(1)} m of a ${(s.data.halfW * 2).toFixed(1)} m street`);
+      }
+    }
+  });
+
   // Roads that share a vertex but not its height.
   for (const [kind, grid] of [['groundSteps', 'surfaceGrid'], ['bridgeSteps', 'bridgeGrid']]) {
     collect(kind, (add) => {

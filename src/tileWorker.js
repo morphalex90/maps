@@ -11,7 +11,7 @@ import {
   Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, profileSampler, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
-import { LineIndex, segDist, fitWidth, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises, raisedStreets } from './roadNetwork.js';
+import { LineIndex, segDist, fitWidth, avoidWalls, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises, raisedStreets } from './roadNetwork.js';
 import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, splitSelf, clipLine, lerp } from './roadLines.js';
 import { decodeTile, keepTile, openTunnels, tunnelId } from './neighbours.js';
 import { seamHeights, wideNetwork } from './seams.js';
@@ -317,12 +317,21 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     return sagAt ? (e, n) => (up?.(e, n) ?? 0) - sagAt(e, n) : up;
   };
 
-  const roadIndex = new LineIndex();
+  const mapped = new LineIndex();
   const carItems = items.filter((r) => !r.foot && !r.rail);
-  for (const r of carItems) roadIndex.add(r.pts, r);
-  const fitted = carItems.map((r) => (r.aisle ? r.width : fitWidth(r, roadIndex, walled)));
+  for (const r of carItems) mapped.add(r.pts, r);
+  const fitted = carItems.map((r) => (r.aisle ? r.width : fitWidth(r, mapped, walled)));
   for (const r of items) r.fullWidth = r.width;
   carItems.forEach((r, i) => (r.width = fitted[i]));
+  // Houses standing on the edge of a street push it aside, except where something hangs on its exact course.
+  const stays = new Set([...landingAt.keys(), ...plan.portals.keys()]);
+  const isStreet = (r) => !r.rail && !r.bridge && !r.underpass && !r.passage;
+  for (const r of items) if (!isStreet(r)) for (const p of r.pts) stays.add(`${p}`);
+  for (const r of carItems) r.nudge = isStreet(r) && !r.aisle;
+  const streetsFirst = carItems.filter((r) => r.nudge).sort((a, b) => b.width - a.width);
+  avoidWalls(streetsFirst, items.filter((r) => isStreet(r) && !r.nudge), walled, (p) => stays.has(`${p}`) || inland(p) < 12);
+  const roadIndex = new LineIndex();
+  for (const r of carItems) roadIndex.add(r.pts, r);
 
   // Widest first: narrower roads then join the surface of the road they meet.
   items.sort((a, b) => a.foot - b.foot || b.width - a.width);
