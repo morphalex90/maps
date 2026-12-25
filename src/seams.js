@@ -3,6 +3,7 @@
 import { neighbourTile, tileLines } from './neighbours.js';
 import { crossingLevels, joinCrossings, joinLooseEnds, solveBridges } from './roadNetwork.js';
 import { densify } from './meshing.js';
+import { PATH_WIDTH } from './roadLines.js';
 import { pairHeights } from './terrain.js';
 import { tileBounds, tileToLonLat } from './tilemath.js';
 
@@ -41,6 +42,7 @@ export async function seamHeights({ z, x, y, tile, tileUrl, project }, bridgeLin
 function solvePair(tiles, beside, heightAt, project, z) {
   const bridges = [];
   const ground = [];
+  const walks = [];
   const groundKeys = new Set();
   const ends = [[], []]; // bridge ends on the shared edge, per tile
   const key = (p) => `${Math.round(p.x * 16)},${Math.round(p.y * 16)}`;
@@ -52,6 +54,7 @@ function solvePair(tiles, beside, heightAt, project, z) {
       if (!type.bridge) {
         for (const k of l.keys) groundKeys.add(k);
         if (!type.foot) ground.push(l);
+        else if (type.width >= PATH_WIDTH.pedestrian && !type.tunnel) walks.push(l);
         continue;
       }
       Object.assign(l, { kind: type.kind, width: type.width, layer, lift: 0, edges: [], open: [0, piece.length - 1].map((at, end) => {
@@ -85,7 +88,7 @@ function solvePair(tiles, beside, heightAt, project, z) {
   const linked = new Set(seam.flatMap(({ a, b }) => [a.l, b.l]));
   for (const l of linked) for (const k of l.keys) for (const o of byKey.get(k)) linked.add(o); // grows while walked
   const inland = ([e, n]) => Math.max(...tiles.map(({ bounds: q }) => Math.min(e - q.minE, q.maxE - e, n - q.minN, q.maxN - n)));
-  solveBridges(bridges.filter((l) => linked.has(l)), groundKeys, heightAt, crossingLevels(ground, bridges), inland);
+  solveBridges(bridges.filter((l) => linked.has(l)), groundKeys, heightAt, crossingLevels(ground, bridges, walks), inland);
   return seam.map(({ a, b }) => ({ kind: a.l.kind, tA: a.t, tB: b.t, y: a.l.deckAt(...a.l.pts[a.end ? a.l.pts.length - 1 : 0]) }));
 }
 

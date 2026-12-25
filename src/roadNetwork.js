@@ -2,7 +2,7 @@
 // spatial lookup of carriageways, realistic widths, and bridge decks solved as one connected network.
 // Coordinates are local [east, north] meters.
 import { densify, offsetLine, polylineLengths } from './meshing.js';
-import { profileSampler } from './streetDetail.js';
+import { profileSampler, roadProfile } from './streetDetail.js';
 
 /** Uniform grid of polyline segments with arbitrary per-line data. */
 export class LineIndex {
@@ -124,18 +124,23 @@ export function surfaceUnder(p, profiled, skip = new Set()) {
 
 /**
  * Builds crossed(p, dir, layer) = level (0 = ground) of the highest road or railway passing under a
- * deck of that layer at p, or null. Lines merging at a shallow angle don't count.
+ * deck of that layer at p, or null. Lines merging at a shallow angle don't count. walks = pedestrian
+ * streets on the ground: only road and rail bridges (crossed(p, dir, layer, true)) make way for them.
  */
-export function crossingLevels(groundLines, bridgeLines) {
+export function crossingLevels(groundLines, bridgeLines, walks = []) {
   const index = new LineIndex();
+  const walkIndex = new LineIndex();
+  for (const l of walks) walkIndex.add(l.pts, 0);
   for (const l of groundLines) index.add(l.pts, 0);
   for (const l of bridgeLines) if (l.kind !== 'foot') index.add(l.pts, Math.max(1, l.layer ?? 1));
-  return (p, d, layer) => {
+  return (p, d, layer, overWalks = false) => {
     let level = null;
-    index.near(p, 7, (seg, across, along) => {
+    const check = (seg, across, along) => {
       if (seg.data >= layer || across > 7 || along < 0 || along > seg.len) return;
       if (Math.abs(d[0] * seg.dir[1] - d[1] * seg.dir[0]) > 0.35) level = Math.max(level ?? 0, seg.data);
-    });
+    };
+    index.near(p, 7, check);
+    if (overWalks) walkIndex.near(p, 7, check);
     return level;
   };
 }
@@ -151,12 +156,24 @@ const APPROACH = 0.07; // grade of the embankments leading up to raised landings
 const SINK_GRADE = 0.12; // grade at which roads come down to a deck they can't pass below
 const LOW = 3.6; // meters between a street and a deck below which the street has to dip
 const HEADROOM_MIN = 4.4; // meters it then gets
-const DIPS = [[0, 0.12], [0, 0.16], [0.8, 0.2]]; // [meters less than that, grade], tried in this order
+const DIPS = [[0, 0.12], [0, 0.16], [0.8, 0.2], [1.3, 0.2], [1.8, 0.2]]; // [meters less than that, grade], tried in this order
 const STAIRS = 0.8; // steepest climb of footbridges over streets
 const STEEP = 0.115; // grade between the ends of a bridge from which the lower one is built up
 const LAYER_BLEND = 40;
 
 const JOIN = 1.5; // meters
+
+/** How many ways meet at each node; a way coming back to its own middle meets itself there. */
+function countUses(lines, count) {
+  for (const { keys } of lines) {
+    const seen = new Set();
+    keys.forEach((k, i) => {
+      if (seen.has(k) && (i === keys.length - 1 ? keys[0] === k && keys.indexOf(k, 1) === i : k === keys[i - 1])) return;
+      seen.add(k);
+      count.set(k, (count.get(k) ?? 0) + 1);
+    });
+  }
+}
 
 /**
  * Lines ending on another one between two of its vertices (the tiler dropped the one at the junction)
@@ -165,7 +182,7 @@ const JOIN = 1.5; // meters
  */
 export function joinLooseEnds(lines, endKeys = new Set(), snap = false) {
   const count = new Map();
-  for (const l of lines) for (const k of new Set(l.keys)) count.set(k, (count.get(k) ?? 0) + 1);
+  countUses(lines, count);
   const index = new LineIndex();
   for (const l of lines) index.add(l.pts, l, 2);
   for (const l of lines) {
@@ -225,7 +242,7 @@ export function joinCrossings(lines, apart = () => false) {
           if (m <= n || seen.has(seg)) return;
           seen.add(seg);
           if ([o.keys[j], o.keys[j + 1]].some((k) => k === l.keys[i] || k === l.keys[i + 1]) || apart(l, o)) return;
-          const at = meet(a, b, seg);
+          const at = meet(a, b, seg, l.kind === 'rail' ? 0.05 : undefined); // switches are shallow
           if (!at) return;
           // Where one of them has a vertex, the other gets the same.
           const v = Math.hypot(at.p[0] - seg.a[0], at.p[1] - seg.a[1]) / seg.len;
@@ -310,18 +327,19 @@ function fillSags(edges) {
  * groundKeys: Set of vertex ids used by lines on the ground.
  * edges = vertices on the tile's edge: [{ i, y }], y = height the neighbouring tile has there too, so
  * the two halves of a bridge meet (undefined if unknown).
- * crossed(p, dir, layer) = level (0 = ground) of the highest road or railway passing under a deck at p, or null.
+ * crossed = see crossingLevels.
  * inland(p) = meters to the edge of the tile(s): embankments have to end before it, as the neighbour doesn't know.
+ * raisedAt = how far streets are built up already, see raisedStreets.
  * Sets line.deckAt(e, n), and line.sagAt(e, n) = meters it lies below ground where it's in a cutting
  * (else null). Returns a Map from vertex id to { at: "e,n", y, raise } for every landing:
  * the ground height decks meet there and how far that is above the terrain.
  */
-export function solveBridges(lines, groundKeys, heightAt, crossed, inland) {
+export function solveBridges(lines, groundKeys, heightAt, crossed, inland, raisedAt = () => null) {
   joinLooseEnds(lines, groundKeys);
-  // Only footbridges: motorway ramps on the same layer often pass over each other all the same.
-  joinCrossings(lines, (a, b) => (a.layer ?? 1) !== (b.layer ?? 1) || a.kind === 'rail' || b.kind === 'rail' || (a.kind !== 'foot' && b.kind !== 'foot'));
+  // Not roads with roads: motorway ramps on the same layer often pass over each other all the same.
+  joinCrossings(lines, (a, b) => (a.layer ?? 1) !== (b.layer ?? 1) || (a.kind === 'rail') !== (b.kind === 'rail') || (a.kind === 'road' && b.kind === 'road'));
   const uses = new Map();
-  for (const l of lines) for (const k of new Set(l.keys)) uses.set(k, (uses.get(k) ?? 0) + 1);
+  countUses(lines, uses);
 
   // Split every way at the nodes it shares with other bridges.
   const nodes = new Map();
@@ -399,12 +417,14 @@ export function solveBridges(lines, groundKeys, heightAt, crossed, inland) {
     for (let i = 1; i < e.pts.length - 1; i++) {
       const [p, q] = [e.pts[i - 1], e.pts[i + 1]];
       const len = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
-      const level = crossed(e.pts[i], [(q[0] - p[0]) / len, (q[1] - p[1]) / len], e.layer);
+      const level = crossed(e.pts[i], [(q[0] - p[0]) / len, (q[1] - p[1]) / len], e.layer, true);
       if (level === null) continue;
       const need = heightAt(...e.pts[i]) + HEADROOM + level * LEVEL_H;
+      const up = level ? null : raisedAt(e.pts[i], [(q[0] - p[0]) / len, (q[1] - p[1]) / len]);
       for (const [v, d] of [[e.a, e.s[i]], [e.b, e.L - e.s[i]]]) {
-        const short = need - (v.cap + d * e.grade);
-        if (!v.from || short <= 0) continue;
+        if (!v.from) continue;
+        const short = need + (up?.(v.from.p) ?? 0) - (v.cap + d * e.grade);
+        if (short <= 0) continue;
         const most = maxRaise(v.from);
         if (most > 0) raises.set(v.from, Math.min(most, Math.max(short, raises.get(v.from) ?? 0)));
       }
@@ -510,6 +530,29 @@ export function spreadRaises(landings, lines) {
   return raise.size ? spreadAlong(raise, linksOf(lines), APPROACH) : raise;
 }
 
+/**
+ * Builds raisedAt(p, dir) = (landing) => meters the highest of the lines crossing at p is lifted by
+ * raises (see spreadRaises), or null. Nothing for the landings that street is lifted by: those would only
+ * push it further up.
+ */
+export function raisedStreets(lines, raises, landings) {
+  const index = new LineIndex();
+  for (const l of lines) {
+    const up = slopeAlong(l, raises);
+    if (up) index.add(l.pts, up);
+  }
+  const own = new Map([...landings.values()].map((v) => [v.at, v.raise]));
+  return (p, d) => {
+    let most = 0;
+    index.near(p, 7, (seg, across, along) => {
+      if (across > 7 || along < 0 || along > seg.len || Math.abs(d[0] * seg.dir[1] - d[1] * seg.dir[0]) <= 0.35) return;
+      most = Math.max(most, seg.data(seg.a[0] + seg.dir[0] * along, seg.a[1] + seg.dir[1] * along));
+    });
+    if (!most) return null;
+    return (q) => ((own.get(`${q}`) ?? 0) > APPROACH * Math.hypot(q[0] - p[0], q[1] - p[1]) ? 0 : most);
+  };
+}
+
 /** The neighbours of every vertex of some lines: Map vertex id -> [[vertex id, meters, from, to]]. */
 function linksOf(lines) {
   const links = new Map();
@@ -543,7 +586,7 @@ function spreadAlong(values, links, grade) {
 /**
  * Streets that dip for a bridge: down to the level of a deck lying in a cutting, or below one that is too
  * low to pass under (railway embankments are often missing in the elevation data). Adds a vertex to those
- * lines there. lines: [{ pts, keys, rail }] on the ground; those with `rail` and the vertices in `level`
+ * lines there. lines: [{ pts, keys, rail, width }] on the ground; those with `rail` and the vertices in `level`
  * stay as they are. reachable(p, meters) = false where a neighbouring tile would have to know; raises =
  * see spreadRaises. Returns a Map from vertex id to [meters below ground, grade].
  */
@@ -559,6 +602,7 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
   for (const l of lines) if (l.rail) rails.add(l.pts, null);
   const streets = lines.filter((l) => !l.rail);
   for (const l of streets) {
+    let surface = null; // the street's own height, which on a slope is above the ground at its middle
     for (let i = 1; i < l.pts.length; i++) {
       const [a, b] = [l.pts[i - 1], l.pts[i]];
       const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -570,7 +614,9 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
           if (!at || Math.min(...[deck0(seg), deckN(seg)].map((q) => Math.hypot(q[0] - at.p[0], q[1] - at.p[1]))) < 1) return;
           const deck = seg.data;
           const sag = deck.kind === 'foot' ? 0 : deck.sagAt?.(...at.p) ?? 0;
-          const gap = deck.deckAt(...at.p) - deck.lift - heightAt(...at.p) - up;
+          surface ??= roadProfile(l.pts, heightAt, (l.width ?? 0) / 2, 0).exact;
+          const street = surface(...at.p);
+          const gap = deck.deckAt(...at.p) - deck.lift - street - up;
           const d = sag > 0.3 ? sag : gap < LOW && gap > -1 ? HEADROOM_MIN - gap : 0; // deeper than that the deck itself is misplaced
           if (d > 0.3 && d > (best?.d ?? 0) && reachable(at.p, sag > 0.3 ? d / SINK_GRADE : (d - leastDip[0]) / leastDip[1])) best = { ...at, d, required: sag > 0.3 };
         });

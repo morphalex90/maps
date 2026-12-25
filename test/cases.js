@@ -17,6 +17,7 @@ export const CASES = [
     { line: [95, 28, -29, -9], y: 160.4 }, // Via del Fiffo, under the railway
     { line: [-90, -26, 29, 8], y: 161.1 },
     { line: [-10, 40, -10, -30], y: 165.6 }, // and across the ground above it
+    { line: [-8, -950.2, -42.5, -950.6], y: 166.1 }, // Via Nazionale, dipping under the railway
   ] },
   { name: 'rastignano', at: [44.4463635, 11.3582182], drives: [
     { line: [9, -13, 16.5, 36], y: 102.7 }, // Via Andrea Costa, a "tunnel" below nothing but a bridge

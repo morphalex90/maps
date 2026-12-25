@@ -6,7 +6,7 @@
     "seams": 0,
     "tunnels": 1,
     "steepDecks": 0,
-    "lowBridges": 4
+    "lowBridges": 1
   },
   "nyc": {
     "blocked": 0,
@@ -15,7 +15,7 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 0,
-    "lowBridges": 2
+    "lowBridges": 1
   },
   "la": {
     "blocked": 0,
@@ -24,16 +24,16 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 30,
-    "lowBridges": 4
+    "lowBridges": 3
   },
   "tokyo": {
     "blocked": 2,
     "groundSteps": 2,
-    "bridgeSteps": 1,
+    "bridgeSteps": 0,
     "seams": 1,
     "tunnels": 0,
     "steepDecks": 9,
-    "lowBridges": 14
+    "lowBridges": 5
   },
   "milan": {
     "blocked": 0,
@@ -45,7 +45,7 @@
     "lowBridges": 2
   },
   "bologna": {
-    "blocked": 3,
+    "blocked": 1,
     "groundSteps": 0,
     "bridgeSteps": 0,
     "seams": 0,
@@ -96,6 +96,6 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 27,
-    "lowBridges": 4
+    "lowBridges": 1
   }
 }

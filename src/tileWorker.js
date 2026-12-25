@@ -11,11 +11,12 @@ import {
   Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, profileSampler, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
-import { LineIndex, segDist, fitWidth, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises } from './roadNetwork.js';
+import { LineIndex, segDist, fitWidth, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises, raisedStreets } from './roadNetwork.js';
 import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, splitSelf, clipLine, lerp } from './roadLines.js';
 import { decodeTile, keepTile, openTunnels, tunnelId } from './neighbours.js';
 import { seamHeights, wideNetwork } from './seams.js';
 import { planTunnels, Trenches } from './underpass.js';
+import { packSolid } from './solids.js';
 
 const NO_SPAWN = new Set(['service', 'track', 'raceway']);
 const LABEL_SPACING = 150;
@@ -81,6 +82,8 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   const areas = new Mesher();
   const waters = new Mesher();
   const collision = []; // walls: ax, az, bx, bz, bottom y, top y
+  const buildingWalls = []; // the same, of buildings
+  const solids = []; // the volumes inside those walls, see solids.js
   const trenchWalls = []; // the same, from half a meter below the trench floor
   const bridges = []; // deck segments for the car: ax, az, ya, bx, bz, yb, halfWidth, line id
   const surfaces = []; // road segments on the ground, same layout (smoothed road height)
@@ -108,6 +111,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       const b = pts[(i + 1) % 4];
       collision.push(a[0], -a[1], b[0], -b[1], y - 1, y + height);
     }
+    packSolid(solids, { rings: [pts], bottom: y - 1, top: y + height, landable: false });
   };
 
   const layer = (name) => tile?.layers[name];
@@ -242,7 +246,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       const pts = piece.map(toLocal);
       const item = { ...base, ...more, pts, caps: [inner(piece[0]), inner(piece[piece.length - 1])] };
       if (!base.bridge && !base.foot) {
-        item.source = { pts: [...pts], keys: piece.map((q) => q.x * 65536 + q.y), raw: piece, rail: base.rail, open: [], edges: [] };
+        item.source = { pts: [...pts], keys: piece.map((q) => q.x * 65536 + q.y), raw: piece, rail: base.rail, width: base.width, open: [], edges: [] };
         if (base.tunnel) Object.assign(item.source, { tunnel: true, cls: base.cls, layer: base.layer, layered: base.layer < 0, item });
         (base.tunnel ? tunnels : groundLines).push(item.source);
       }
@@ -282,10 +286,13 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
       addItems(base, raw, E, toLocal, { deck, passage: tunnel });
     }
   });
-  const crossed = crossingLevels(groundLines, bridgeLines);
+  const crossed = crossingLevels(groundLines, bridgeLines, items.filter((r) => r.foot && !r.bridge && !r.passage && r.width >= PATH_WIDTH.pedestrian));
   const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n);
   if (heights) await seamHeights({ z, x, y, tile, tileUrl, project }, bridgeLines);
-  const landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland);
+  // Twice: some bridges cross a street that is built up to reach another one.
+  let landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland);
+  const builtUpStreets = spreadRaises(landings, groundLines);
+  if (builtUpStreets.size) landings = solveBridges(bridgeLines, groundKeys, heightAt, crossed, inland, raisedStreets(groundLines, builtUpStreets, landings));
   const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines }, isPassage);
   const raises = spreadRaises(landings, groundLines);
   const landingAt = new Map([...landings.values()].map((v) => [v.at, v.y]));
@@ -483,7 +490,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     trenches.addWalls(roofs, heightAt, COLORS.kerb, (a, b, bottom, top) => trenchWalls.push(a[0], -a[1], b[0], -b[1], bottom, top), streetAbove);
   }
 
-  /** Stretches [t0, t1] of wall a-b that a passage goes through. */
+  /** Stretches [t0, t1, road height] of wall a-b that a passage goes through. */
   const archways = (a, b, base = null) => {
     const dx = b[0] - a[0];
     const dy = b[1] - a[1];
@@ -506,7 +513,9 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
         const v = (wx * dy - wy * dx) / (len * cross); // along the passage
         const half = seg.data.half / Math.abs(cross);
         if (v < 0 || v > seg.len || u + half <= 0 || u - half >= len) return;
-        out.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len)]);
+        const at = [seg.a[0] + seg.dir[0] * v, seg.a[1] + seg.dir[1] * v];
+        const y = road.yAt && !road.underpass ? road.yAt(...at) - road.lift : heightAt(...at);
+        out.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len), y]);
       });
     }
     return out;
@@ -586,6 +595,11 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     }
   }
 
+  const decks = new LineIndex();
+  for (let i = 0; i < bridges.length; i += 8) {
+    const [ax, az, ya, bx, bz, yb, half] = bridges.slice(i, i + 7);
+    decks.add([[ax, -az], [bx, -bz]], { ya, yb, half }, half);
+  }
   const builtUp = new Occupancy();
   for (const b of footprints) builtUp.addBuilding(b.outer);
   // Buildings with a known height, to estimate the others from.
@@ -647,6 +661,25 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     return guessHeight(area, b.seed) + (area >= 80 && occupied(p) > 0.3 ? 5 : 0);
   }
 
+  /** Height of the lowest bridge deck above a building that lies mostly below bridges, else Infinity. */
+  function deckOver(b) {
+    let [all, below, low] = [0, 0, Infinity];
+    for (let i = 0; i < 6; i++) {
+      for (let j = 0; j < 6; j++) {
+        const p = [b.x0 + ((i + 0.5) / 6) * (b.x1 - b.x0), b.y0 + ((j + 0.5) / 6) * (b.y1 - b.y0)];
+        if (!inFootprint(p, b)) continue;
+        all++;
+        let deck = Infinity;
+        decks.near(p, 8, (s, across, along) => {
+          if (across < s.data.half && along >= 0 && along <= s.len) deck = Math.min(deck, s.data.ya + ((s.data.yb - s.data.ya) * along) / s.len);
+        });
+        if (deck < Infinity) below++;
+        low = Math.min(low, deck);
+      }
+    }
+    return below > all * 0.4 ? low : Infinity;
+  }
+
   /** Share of the ground around p covered by buildings. */
   function occupied(p) {
     let hit = 0;
@@ -663,12 +696,15 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     let h = p.render_height ?? 5;
     // OpenMapTiles uses exactly 5 m when OSM has no height/levels: guess from the footprint size
     // (a split building's area is unknown, but it's big).
-    if (h === 5 && min === 0) h = b.cut ? guessHeight(2000, b.seed) : likelyHeight(b, area);
+    const guessed = h === 5 && min === 0;
+    if (guessed) h = b.cut ? guessHeight(2000, b.seed) : likelyHeight(b, area);
     const inside = poisInside(b.outer);
     const pois = new Set(inside.map((q) => q.kind));
     const colour = tagColour(p.colour);
     // Lowest ground under the footprint; uphill walls just go into the slope.
     const base = b.outer.reduce((lo, [e, n]) => Math.min(lo, heightAt(e, n)), Infinity);
+    // Shops in the arches of a viaduct stay below its tracks.
+    if (guessed) h = Math.min(h, Math.max(3, deckOver(b) - 1 - base));
     // Typical height of a building made of parts: one tower doesn't turn a palace into a skyscraper.
     let typical = h;
     if (b.parts?.length) {
@@ -703,8 +739,19 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     const pitched = pitchable ? pitchedRoof(outer) : null;
     const eave = pitched ? Math.max(bottom + Math.min(h, Math.max(2.5, h * 0.55)), top - pitched.rise) : top;
 
-    const openings = min < PASSAGE_H ? (a, b) => archways(a, b, bottom) : null;
-    const openTop = eave - bottom < PASSAGE_H + 0.8 ? eave : bottom + PASSAGE_H;
+    const arches = new Map(); // wall -> its archways
+    let sill = bottom; // of the highest archway: on a slope the street can lie above the building's foot
+    if (min < PASSAGE_H) {
+      for (const ring of rings) {
+        ring.forEach((p, i) => {
+          const found = archways(p, ring[(i + 1) % ring.length], bottom).filter((o) => o[2] < eave && o[2] + PASSAGE_H > bottom);
+          if (found.length) arches.set(p, found);
+          for (const o of found) sill = Math.max(sill, o[2]);
+        });
+      }
+    }
+    const openings = arches.size ? (a) => arches.get(a) : null;
+    const openTop = eave - sill < PASSAGE_H + 0.8 ? eave : sill + PASSAGE_H;
     const wall = (mesh, from, to, color, opts) => addWalls(mesh, rings, from, to, color, { openings, openTop, ...opts });
     // Whole floors: snap the window grid so the top floor isn't cut in half.
     const floors = (from, to, target) => (to - from) / Math.max(1, Math.round((to - from) / target));
@@ -732,23 +779,26 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       wall(walls, bottom, eave, plaster, { floorH: floors(bottom, eave, 3.1) });
     }
 
+    const roofFrom = roofs.pos.length;
     if (pitched) pitched.add(roofs, eave, style === 'landmark' && colour ? roof : pick(tiles, seed + 4));
     else fillPolygon(roofs, { outer, holes: b.holes }, top, roof);
+    const roofShape = pitched ? roofs.pos.slice(roofFrom) : [];
     if (min > 0.5) fillPolygon(roofs, b, bottom, roof); // underside (roof material is double-sided)
 
     map.buildings.push(b.outer);
-    if (min < 2) {
-      occ.addBuilding(b.outer);
-      for (const ring of rings) {
-        for (let i = 0; i < ring.length; i++) {
-          const p = ring[i];
-          const q = ring[(i + 1) % ring.length];
-          for (const [t0, t1] of gaps(archways(p, q, bottom))) {
-            collision.push(p[0] + (q[0] - p[0]) * t0, -(p[1] + (q[1] - p[1]) * t0), p[0] + (q[0] - p[0]) * t1, -(p[1] + (q[1] - p[1]) * t1), bottom, top);
-          }
+    if (min < 2) occ.addBuilding(b.outer);
+    for (const ring of rings) {
+      ring.forEach((p, i) => {
+        const q = ring[(i + 1) % ring.length];
+        const arch = arches.get(p);
+        const wallFrom = arch ? openTop : bottom;
+        if (eave > wallFrom) buildingWalls.push(p[0], -p[1], q[0], -q[1], wallFrom, eave);
+        for (const [t0, t1] of arch ? gaps(arch) : []) {
+          buildingWalls.push(p[0] + (q[0] - p[0]) * t0, -(p[1] + (q[1] - p[1]) * t0), p[0] + (q[0] - p[0]) * t1, -(p[1] + (q[1] - p[1]) * t1), bottom, openTop);
         }
-      }
+      });
     }
+    packSolid(solids, { rings, bottom, top: eave, roof: roofShape });
     buildings++;
   }
 
@@ -953,7 +1003,10 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       const a = pts[i];
       return [a[0], -a[1], heightAt(a[0], a[1]), b[0], -b[1], heightAt(b[0], b[1]), width / 2, 0];
     }));
-    const collisionArr = new Float32Array(clearRoads(collision, surfaces.concat(nearby)).concat(clearRoads(trenchWalls, surfaces, 1.7)));
+    const streets = surfaces.concat(nearby);
+    // Bridges lead through buildings too, but not through what stands on the ground.
+    const collisionArr = new Float32Array(clearRoads(collision, streets).concat(clearRoads(buildingWalls, streets.concat(bridges)), clearRoads(trenchWalls, surfaces, 1.7)));
+    const solidArr = new Float32Array(solids);
     const bridgeArr = new Float32Array(bridges);
     const surfaceArr = new Float32Array(surfaces);
     const nameSegArr = new Float32Array(nameSegs);
@@ -961,7 +1014,7 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
     const propArrs = Object.fromEntries(Object.entries(props).map(([k, v]) => [k, new Float32Array(v)]));
     const minimap = drawMinimap(map, bounds);
 
-    const transfer = [collisionArr.buffer, bridgeArr.buffer, surfaceArr.buffer, nameSegArr.buffer, nameIdxArr.buffer];
+    const transfer = [collisionArr.buffer, solidArr.buffer, bridgeArr.buffer, surfaceArr.buffer, nameSegArr.buffer, nameIdxArr.buffer];
     for (const m of Object.values(meshes)) transfer.push(m.pos.buffer, m.normal.buffer, m.uv.buffer, m.col.buffer);
     for (const a of Object.values(propArrs)) transfer.push(a.buffer);
     if (terrain) transfer.push(terrain.pos.buffer, terrain.normal.buffer, terrain.index.buffer);
@@ -976,6 +1029,7 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
         terrain,
         heightmap,
         collision: collisionArr,
+        solids: solidArr,
         bridges: bridgeArr,
         surfaces: surfaceArr,
         props: propArrs,
@@ -1115,11 +1169,11 @@ function clearRoads(walls, roads, drop = Infinity) {
         const [wx, wz] = [seg.a[0] - ax, seg.a[1] - az];
         const u = (wx * seg.dir[1] - wz * seg.dir[0]) / cross; // along the wall
         const v = (wx * dz - wz * dx) / (len * cross); // along the road
-        if (v < 0 || v > seg.len || u < 0 || u > len) return;
+        if (v < -0.05 || v > seg.len + 0.05 || u < 0 || u > len) return; // may be right at a bend
         const y = seg.data.ya + ((seg.data.yb - seg.data.ya) * v) / seg.len;
         if (y > top - 0.2 || y + 1.2 < bottom || y - bottom > drop) return;
         if ((v < 1.5 && ends.get(key(...seg.a)) < 2) || (v > seg.len - 1.5 && ends.get(key(...seg.b)) < 2)) return;
-        const half = Math.min(8, ROAD_CLEAR / Math.abs(cross));
+        const half = Math.min(20, ROAD_CLEAR / Math.abs(cross));
         open.push([Math.max(0, (u - half) / len), Math.min(1, (u + half) / len)]);
         over = Math.max(over, y + PASSAGE_H);
       });

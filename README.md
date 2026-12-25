@@ -30,6 +30,8 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 
 - `src/world.js` – tile streaming, chunk meshes, collision + street-name lookup across tiles
 - `src/tileWorker.js` – decodes a tile, clips to tile edges, builds meshes, signs, labels, minimap image
+- `src/solids.js` – buildings as solid bodies: which one is at a point, and how high its roof is there. Walls stop the car at
+  any height, roofs can be landed and driven on, raised parts and archways can be passed below
 - `src/roadNetwork.js` – how roads relate: widths that fit dual carriageways and walls, junctions, bridge decks solved
   as one network (viaducts stay up across OSM way splits)
 - `src/seams.js` – bridges across a tile edge: solves both tiles together, so the halves meet at the same height
@@ -54,7 +56,8 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
 ## Tests
 
 `npm test` loads real places in headless Chromium, counts defects (blocked roads, height steps, tile seams, low bridges, steep
-decks, broken tunnels) against `test/limits.json` and drives a few roads. It needs network access and a browser:
+decks, broken tunnels) against `test/limits.json`, drives a few roads and throws the car at buildings (walls, roofs, undersides, courtyards,
+archways; any failure fails the run). It needs network access and a browser:
 `npx playwright-core install chromium`, or set `CHROME_PATH`. See `test/run.js` for options.
 
 Map data © OpenStreetMap contributors (ODbL), tiles by OpenFreeMap, terrain by AWS Terrain Tiles (Mapzen/Tilezen sources), search by Photon.

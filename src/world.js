@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { makeProjection, closestOnSegment } from './geo.js';
 import { SegmentGrid } from './grid.js';
-
+import { SolidGrid } from './solids.js';
 import { TUNNEL_H } from './roadLines.js';
 import { TILE_ZOOM, lonLatToTile } from './tilemath.js';
 import { buildSignMeshes, buildShopSigns } from './signs.js';
@@ -20,6 +20,11 @@ const START_DIST = 150; // tiles within this many meters of the origin are neede
 const EDGE_BLEND = 1.5; // meters past a road's edge over which its surface eases into the terrain
 const ORDER = { ground: -4, terrain: -3, areas: -2, waters: -1 }; // of drawing; everything else after them
 const JOINT = 1; // meters by which two lines may differ in height near their common end
+const STEP_UP = 1.2; // meters above the car up to which a surface still carries it
+const BODY = [0.3, 1.1]; // meters above its wheels between which the car can be inside something
+const PASSAGE_H = 4.2; // headroom of streets through buildings (as in tileWorker.js)
+const PASSAGE_CLEAR = 1.7; // half the width kept free along a street that only cuts a building's corner
+const HIGH_DECK = 4; // meters above the ground from which a bridge is clear of everything standing there
 const TRENCH = 1; // meters below the terrain from which a road lies in a trench
 
 export class World {
@@ -221,6 +226,7 @@ export class World {
       heightAt,
       minHeight: r.heightmap ? r.heightmap.reduce((m, h) => Math.min(m, h), Infinity) : undefined,
       buildingGrid,
+      solids: new SolidGrid(r.solids),
       roadGrid,
       bounds: r.bounds,
       labels: r.labels,
@@ -267,8 +273,22 @@ export class World {
    * the car is on (or just below) it. currentY lets the car pass under bridges instead of popping
    * up onto them. Continuous: past its edge a road eases into the terrain over EDGE_BLEND meters,
    * and overlapping roads take the highest, so the car never meets a step between surfaces.
+   * Roofs carry a car that comes from above; without currentY they don't count.
    */
   groundAt(x, z, currentY = Infinity) {
+    const street = this.streetAt(x, z, currentY);
+    if (currentY === Infinity) return street;
+    let roof = street;
+    this.#solidsAt(x, z, (s) => {
+      if (!s.landable || s.top <= roof || s.top > currentY + STEP_UP) return;
+      if (s.top > currentY + BODY[0] && this.#passageAt(x, z, currentY, s) !== null) return; // the car is on the street below it
+      roof = s.top;
+    });
+    return roof;
+  }
+
+  /** groundAt without the roofs. */
+  streetAt(x, z, currentY = Infinity) {
     const terrain = this.heightAt(x, z);
     let road = -Infinity;
     let past = -Infinity; // the same for lines that end before this spot: the one going on from there counts
@@ -309,7 +329,7 @@ export class World {
 
   /**
    * Every deck line (bridge or road) near x/z: fn(height there, distance, halfWidth, id,
-   * is it past the end of its nearest segment?). Each line
+   * is it past the end of its nearest segment?, the nearest point [x, z] on it). Each line
    * reports only its nearest segment: a neighbouring segment's clamped end must not count, or the
    * next vertex's height would apply up to halfW before it (a step at every vertex on a slope).
    */
@@ -323,22 +343,99 @@ export class World {
         const len2 = dx * dx + dz * dz;
         const along = len2 > 0 ? ((x - seg.ax) * dx + (z - seg.az) * dz) / len2 : 0;
         const t = Math.max(0, Math.min(1, along));
-        const d = Math.hypot(x - (seg.ax + dx * t), z - (seg.az + dz * t));
+        const foot = [seg.ax + dx * t, seg.az + dz * t];
+        const d = Math.hypot(x - foot[0], z - foot[1]);
         const prev = near.get(id);
-        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW, id, along !== t]);
+        if (!prev || d < prev[0]) near.set(id, [d, ya + (yb - ya) * t, halfW, id, along !== t, foot]);
       });
-      for (const [d, y, halfW, id, beyond] of near.values()) fn(y, d, halfW, id, beyond);
+      for (const [d, y, halfW, id, beyond, foot] of near.values()) fn(y, d, halfW, id, beyond, foot);
     }
   }
 
   /** Is something at height y on a high bridge, clear of whatever stands on the ground there? */
   onHighDeck(x, z, y) {
-    return y > this.heightAt(x, z) + 4;
+    if (y < this.heightAt(x, z) + HIGH_DECK) return false;
+    let on = false;
+    this.#decksAt('bridgeGrid', x, z, (deck, d, halfW) => (on ||= d <= halfW && y > deck - 1 && y < deck + PASSAGE_H));
+    return on;
+  }
+
+  /** Every building (or box around a prop) whose footprint contains x/z, see SolidGrid.at. */
+  #solidsAt(x, z, fn) {
+    for (const c of this.chunks.values()) c.solids?.at(x, z, fn);
+  }
+
+  /**
+   * Height of the street or bridge that leads through a building at x/z, with something at height y on
+   * it (or in the air above it, up to the ceiling); null if there is none.
+   */
+  #passageAt(x, z, y, solid) {
+    let floor = null;
+    const check = (high) => (deck, d, halfW, id, beyond, foot) => {
+      if (y < deck - 1 || y > deck + PASSAGE_H || deck <= (floor ?? -Infinity)) return;
+      // Its full width where it runs through the building, else what is kept clear of walls.
+      const through = high ? deck > this.heightAt(x, z) + HIGH_DECK : solid.landable && solid.grid.contains(solid.o, foot[0], foot[1]);
+      if (d <= (through ? halfW + (high ? 0 : 0.4) : Math.min(halfW, PASSAGE_CLEAR))) floor = deck;
+    };
+    this.#decksAt('surfaceGrid', x, z, check(false));
+    this.#decksAt('bridgeGrid', x, z, check(true));
+    return floor;
+  }
+
+  /** Is a car with its wheels at height y inside a building (or another solid, unless buildingsOnly) there? */
+  insideSolid(x, z, y, buildingsOnly = false) {
+    let inside = false;
+    this.#solidsAt(x, z, (s) => {
+      if (inside || (buildingsOnly && !s.landable) || y + BODY[1] < s.bottom || y > s.top - BODY[0]) return;
+      if (this.#passageAt(x, z, y, s) === null) inside = true;
+    });
+    return inside;
+  }
+
+  /** Lowest ceiling above something at height y: a building's underside, a passage or a tunnel. */
+  ceilingAt(x, z, y) {
+    let ceiling = this.roofAt(x, z, y);
+    if (ceiling < y + 1) ceiling = Infinity; // on the ground above the tunnel
+    this.#solidsAt(x, z, (s) => {
+      if (!s.landable || s.top < y + 1) return;
+      let bottom = s.bottom;
+      if (bottom < y + 1) {
+        const floor = this.#passageAt(x, z, y, s);
+        if (floor === null || floor + PASSAGE_H > s.top - BODY[0]) return;
+        bottom = floor + PASSAGE_H;
+      }
+      ceiling = Math.min(ceiling, bottom);
+    });
+    return ceiling;
   }
 
   /** Collision query across loaded tiles (same interface as SegmentGrid). */
   query(x, z, r, fn) {
     for (const c of this.chunks.values()) c.buildingGrid?.query(x, z, r, fn);
+  }
+
+  /** Nearest spot on a street clear of buildings and other obstacles: { x, z, y, heading along it }, or null. */
+  nearestRoad(x, z) {
+    for (const reach of [40, 150, 500]) {
+      let best = null;
+      const near = (seg) => {
+        const { ya, yb, halfW, id } = seg.data;
+        const len = Math.hypot(seg.bx - seg.ax, seg.bz - seg.az);
+        if (id < 0 || halfW < 1.5 || len < 1e-6) return;
+        const [cx, cz] = closestOnSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+        const d = Math.hypot(x - cx, z - cz);
+        if (d >= (best?.d ?? reach)) return;
+        const y = ya + ((yb - ya) * Math.hypot(cx - seg.ax, cz - seg.az)) / len;
+        let clear = !this.insideSolid(cx, cz, y);
+        this.query(cx, cz, 2.5, (w) => {
+          if (y < w.data.top - 0.2 && y + 1.2 > w.data.bottom && distanceTo(w, cx, cz) < 1.3) clear = false;
+        });
+        if (clear) best = { x: cx, z: cz, y, d, heading: Math.atan2(seg.bx - seg.ax, seg.bz - seg.az) };
+      };
+      for (const c of this.chunks.values()) c.surfaceGrid?.query(x, z, reach, near);
+      if (best) return best;
+    }
+    return null;
   }
 
   nearestStreet(x, z, maxDist = 30) {
@@ -366,6 +463,11 @@ export class World {
     for (const c of this.chunks.values()) n += c.buildings ?? 0;
     return n;
   }
+}
+
+function distanceTo(seg, x, z) {
+  const [cx, cz] = closestOnSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+  return Math.hypot(x - cx, z - cz);
 }
 
 function rectDistance({ minE, maxE, minN, maxN }, e, n) {

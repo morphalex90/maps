@@ -1,4 +1,4 @@
-// World tests: loads real places in a headless browser, counts defects and drives a few roads.
+// World tests: loads real places in a headless browser, counts defects, throws the car at buildings and drives a few roads.
 //
 //   npm test                    all places, compared with test/limits.json
 //   npm test -- london milan    only these
@@ -13,6 +13,7 @@ import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
 import { CASES } from './cases.js';
 import { driveResult, measureWorld, startDrive } from './checks.js';
+import { testCollisions } from './collisions.js';
 
 const PARALLEL = 3;
 const MAX_JOLT = 1; // meters the car may rise or drop within 50 ms
@@ -93,6 +94,13 @@ async function runCase({ name, at, measure = true, drives = [] }, lines, fail) {
         if (verbose || n > (known[kind] ?? Infinity)) lines.push(...where[kind].map((w) => `      ${w}`));
         if (update) known[kind] = Math.min(n, known[kind] ?? Infinity);
       }
+      const crashes = await page.evaluate(testCollisions, {});
+      const kinds = Object.keys(crashes.tried);
+      for (const kind of kinds.filter((k) => crashes.counts[k])) {
+        fail(`collisions, ${kind}: ${crashes.counts[kind]} of ${crashes.tried[kind]}`);
+        lines.push(...crashes.where[kind].map((w) => `      ${w}`));
+      }
+      lines.push(`  collisions: ${kinds.map((k) => `${k} ${crashes.tried[k] - crashes.counts[k]}/${crashes.tried[k]}`).join(', ')}`);
     }
     for (const drive of drives) {
       await page.evaluate(startDrive, drive);

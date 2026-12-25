@@ -261,7 +261,9 @@ async function start() {
     car.update(dt, gamepads.poll(input), world);
     gamepads.feel(car);
     audio.update(dt, car);
+    if (car.rescued) showToast('Back on the road', 'The car was stuck');
     car.landingImpact = car.wallImpact = 0;
+    car.rescued = false;
     streamTimer -= dt;
     if (streamTimer <= 0) {
       streamTimer = 0.5;

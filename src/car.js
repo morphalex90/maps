@@ -65,9 +65,15 @@ const NOS_DURATION = 5; // s of boost in a full bottle
 const NOS_REFILL = 25; // s to refill an empty bottle
 const NOS_REFILL_DELAY = 1.5; // s after use before it starts refilling
 
-// Collision: two circles along the body (front and rear half)
+// Collision: circles along the body (front, rear and in between, so nothing thin slips through)
 const RESTITUTION = 0.25;
 const WALL_FRICTION = 0.3; // Coulomb friction scraping along a wall
+const BODY_H = 1.25; // meters
+const EJECT_SPEED = 6; // m/s at which a part of the car that is inside something is pushed out
+const EJECT_REACH = [3, 10, 30]; // meters around it within which the way out is looked for
+const BELLY = 0.15; // meters the wheels can hang below what the car's middle rests on
+const LEDGE = 1.1; // steeper than this (rise over run) it isn't a slope but an edge
+const WEDGED = { reach: 1.5, time: 4, tries: 0.8 }; // not getting further than reach (m) for time (s) while pushing forwards and backwards for tries (s) each
 const SUSPENSION_TRAVEL = 0.12; // m the wheels can drop before they leave the road
 
 export class Car {
@@ -109,6 +115,9 @@ export class Car {
   landingImpact = 0; // m/s, of this frame (cleared by the main loop)
   wallImpact = 0; // the same for walls
   lastGear = 1;
+  wedge = null; // where it last got to, see unwedge()
+  rescued = false; // was just put back on a street (cleared by the main loop)
+  free = null; // last place outside every building: { x, z, heading }
 
   constructor(spec = CARS[0]) {
     this.object = new THREE.Group(); // follows the ground
@@ -196,6 +205,7 @@ export class Car {
     this.airborne = false;
     this.flying = false;
     this.lastTarget = undefined;
+    this.free = this.wedge = null;
     this.sync();
   }
 
@@ -206,6 +216,7 @@ export class Car {
       this.step(STEP, input, world);
       this.accumulator -= STEP;
     }
+    this.unwedge(dt, world);
     this.suspension(dt);
     for (const w of this.wheels) {
       if (w.rear && this.handbrakeLocked) continue; // locked by the handbrake
@@ -216,6 +227,25 @@ export class Car {
     this.brakeLightMat.emissive.setHex(this.brake > 0.05 || input.handbrake ? 0xff1a1a : 0x000000);
     this.sync();
     this.updateExhaust(dt);
+  }
+
+  /** Dropped into a light well or between two houses there may be no way out: back to the nearest street. */
+  unwedge(dt, world) {
+    const p = this.position;
+    const w = this.wedge;
+    if (!w || Math.hypot(p.x - w.x, p.y - w.y, p.z - w.z) > WEDGED.reach) {
+      this.wedge = { x: p.x, y: p.y, z: p.z, time: 0, ahead: 0, back: 0 };
+      return;
+    }
+    if (this.pedal < 0.3) return;
+    w.time += dt;
+    w[this.gear < 0 ? 'back' : 'ahead'] += dt;
+    if (w.time < WEDGED.time || Math.min(w.ahead, w.back) < WEDGED.tries) return;
+    const spot = world.nearestRoad?.(p.x, p.z);
+    this.wedge = null;
+    if (!spot) return;
+    this.place(spot.x, spot.z, spot.heading, spot.y);
+    this.rescued = true;
   }
 
   /** Smoke from the tailpipe (more under load, a puff on each shift) and the NOS flame. */
@@ -441,6 +471,7 @@ export class Car {
    */
   vertical(h, world) {
     const p = this.position;
+    const [ridePitch, rideRoll] = [this.groundPitch, this.groundRoll];
     const ground = this.probeGround(world);
     const target = ground + ROAD_LIFT;
     const prevY = p.y;
@@ -459,14 +490,23 @@ export class Car {
       this.vz = surfaceVz;
       y = target;
     }
+    // Bumping the roof against something above.
+    if (y > prevY && world.ceilingAt) {
+      const most = world.ceilingAt(p.x, p.z, prevY) - BODY_H;
+      if (y > most) {
+        y = Math.max(target, Math.min(prevY, most));
+        if (this.vz > 2) this.landingImpact = Math.max(this.landingImpact, this.vz);
+        this.vz = Math.min(0, this.vz);
+      }
+    }
     p.y = y;
     this.lastTarget = target;
     this.flying = y > target; // wheels off the surface at all
     // Suspension travel keeps the tyres on the road over small bumps.
     this.airborne = y - target > SUSPENSION_TRAVEL;
     if (this.airborne && !wasAirborne) {
-      this.airPitch = this.groundPitch; // leaves the ramp at the ramp's angle
-      this.airRoll = this.groundRoll;
+      this.airPitch = ridePitch; // leaves the ramp at the ramp's angle
+      this.airRoll = rideRoll;
       this.airTime = 0;
     }
     if (this.airborne) {
@@ -601,7 +641,7 @@ export class Car {
     this.body.rotation.set(-this.bodyPitch, 0, this.bodyRoll, 'YXZ');
   }
 
-  /** Ground (terrain or bridge deck) under the car from 4 probes; also the slope pitch/roll. */
+  /** Ground (terrain, bridge deck or roof) under the car from 5 probes; also the slope pitch/roll. */
   probeGround(world) {
     if (!world.groundAt) return this.position.y - ROAD_LIFT;
     const p = this.position;
@@ -611,47 +651,87 @@ export class Car {
     const fz = Math.cos(this.heading);
     const lx = fz; // car's left
     const lz = -fx;
-    const hf = world.groundAt(p.x + fx * 1.6, p.z + fz * 1.6, cur);
-    const hb = world.groundAt(p.x - fx * 1.6, p.z - fz * 1.6, cur);
-    const hl = world.groundAt(p.x + lx * 0.9, p.z + lz * 0.9, cur);
-    const hr = world.groundAt(p.x - lx * 0.9, p.z - lz * 0.9, cur);
+    let hf = world.groundAt(p.x + fx * 1.6, p.z + fz * 1.6, cur);
+    let hb = world.groundAt(p.x - fx * 1.6, p.z - fz * 1.6, cur);
+    let hl = world.groundAt(p.x + lx * 0.9, p.z + lz * 0.9, cur);
+    let hr = world.groundAt(p.x - lx * 0.9, p.z - lz * 0.9, cur);
+    // Its middle decides whether the car stands on something. It bridges narrow gaps, and wheels that
+    // hang over an edge (or face one) don't tilt it.
+    const middle = world.groundAt(p.x, p.z, cur);
+    const across = (a, b, reach) => (Math.min(a, b) > middle + LEDGE * reach ? (a + b) / 2 : middle);
+    const h = Math.max(across(hf, hb, 1.6), across(hl, hr, 0.9));
+    const level = (a, b, reach) => {
+      const [offA, offB] = [a, b].map((v) => Math.abs(v - h) > LEDGE * reach);
+      if (offA && offB) return [h, h];
+      return offA ? [2 * h - b, b] : offB ? [a, 2 * h - a] : [a, b];
+    };
+    [hf, hb] = level(hf, hb, 1.6);
+    [hl, hr] = level(hl, hr, 0.9);
     this.groundPitch = Math.atan2(hf - hb, 3.2);
     this.groundRoll = Math.atan2(hl - hr, 1.8);
-    return (hf + hb + hl + hr) / 4;
+    return Math.max((hf + hb + hl + hr) / 4, h - BELLY); // on a ridge it rests on its floor
   }
 
-  /** Two circles along the body; on impact the velocity into the wall bounces back a little. */
+  /** Three circles along the body; on impact the velocity into the wall bounces back a little. */
   collide(world) {
     const S = this.spec;
-    const sh = Math.sin(this.heading);
-    const ch = Math.cos(this.heading);
-    if (world.onHighDeck?.(this.position.x, this.position.z, this.position.y)) return;
-    for (const off of S.HIT_OFFSETS) {
-      const p = this.position;
-      const cx = p.x + sh * off;
-      const cz = p.z + ch * off;
-      let nx = 0;
-      let nz = 0;
-      let depth = 0;
-      world.query(cx, cz, S.HIT_RADIUS, (seg) => {
-        if (seg.data && (p.y > seg.data.top - 0.2 || p.y + 1.2 < seg.data.bottom)) return; // passing above or below it
-        const [qx, qz] = closestOnSegment(cx, cz, seg.ax, seg.az, seg.bx, seg.bz);
-        const dx = cx - qx;
-        const dz = cz - qz;
-        const d = Math.hypot(dx, dz);
-        if (d >= S.HIT_RADIUS || d < 1e-6) return;
-        if (S.HIT_RADIUS - d > depth) {
-          depth = S.HIT_RADIUS - d;
-          nx = dx / d;
-          nz = dz / d;
-        }
-      });
-      if (!depth) continue;
+    const p = this.position;
+    for (const off of [...S.HIT_OFFSETS, (S.HIT_OFFSETS[0] + S.HIT_OFFSETS[1]) / 2]) {
+      const cx = p.x + Math.sin(this.heading) * off;
+      const cz = p.z + Math.cos(this.heading) * off;
+      if (world.onHighDeck?.(cx, cz, p.y)) continue; // nothing on the ground reaches up here
+      const inside = world.insideSolid?.(cx, cz, p.y);
+      const hit = inside ? this.wayOut(world, cx, cz) : this.nearestWall(world, cx, cz, S.HIT_RADIUS);
+      if (!hit) continue;
+      const { nx, nz } = hit;
+      // As far as it came in this step, or slowly when it was already in there (coming down beside a wall).
+      const most = (EJECT_SPEED + (inside ? 0 : Math.hypot(this.vx, this.vy) + Math.abs(this.yawRate * off))) * STEP;
+      const depth = Math.min(most, inside ? hit.d + S.HIT_RADIUS : S.HIT_RADIUS - hit.d);
       p.x += nx * depth;
       p.z += nz * depth;
-
       this.wallImpulse(off, nx, nz);
     }
+    this.stayOutside(world);
+  }
+
+  /** Nearest wall at the car's height within r of a point: { d, nx, nz (towards the point), qx, qz }, or null. */
+  nearestWall(world, x, z, r, accept = null) {
+    const y = this.position.y;
+    let best = null;
+    world.query(x, z, r, (seg) => {
+      if (seg.data && (y > seg.data.top - 0.2 || y + 1.2 < seg.data.bottom)) return; // passing above or below it
+      const [qx, qz] = closestOnSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+      const d = Math.hypot(x - qx, z - qz);
+      if (d >= (best?.d ?? r) || d < 1e-6) return;
+      const wall = { d, nx: (x - qx) / d, nz: (z - qz) / d, qx, qz };
+      if (!accept || accept(wall)) best = wall;
+    });
+    return best;
+  }
+
+  /** From inside a building: the nearest wall with free space behind it, its normal pointing there. */
+  wayOut(world, x, z) {
+    for (const r of EJECT_REACH) {
+      const wall = this.nearestWall(world, x, z, r, (w) => !world.insideSolid(w.qx - w.nx * 0.3, w.qz - w.nz * 0.3, this.position.y));
+      if (wall) return { d: wall.d, nx: -wall.nx, nz: -wall.nz };
+    }
+    return null;
+  }
+
+  /** The car's middle never enters a building: whatever got it there, it goes back to where it was free. */
+  stayOutside(world) {
+    if (!world.insideSolid) return;
+    const p = this.position;
+    if (!world.insideSolid(p.x, p.z, p.y, true)) {
+      this.free = { x: p.x, z: p.z, heading: this.heading };
+      return;
+    }
+    const f = this.free;
+    if (!f || world.insideSolid(f.x, f.z, p.y, true)) return; // a building appeared around it: collide() pushes it out
+    [p.x, p.z, this.heading] = [f.x, f.z, f.heading];
+    this.vx *= -RESTITUTION;
+    this.vy *= -RESTITUTION;
+    this.yawRate = 0;
   }
 
   /**
