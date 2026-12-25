@@ -11,10 +11,10 @@ import {
   Occupancy, addRoadMarkings, addZebra, addRunwayMarkings, addTrack, addBridgeStructure, roadProfile, profileSampler, addRoadSkirts,
   placeLamps, placeAvenueTrees, placeAreaTrees, furnitureType, placeFurniture, placeParkingLots, placeKerbParking,
 } from './streetDetail.js';
-import { LineIndex, segDist, fitWidth, avoidWalls, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises, raisedStreets } from './roadNetwork.js';
+import { LineIndex, segDist, fitWidth, avoidWalls, onOtherRoad, surfaceUnder, crossingLevels, sinkCrossings, slopeAlong, solveBridges, spreadRaises, raisedStreets, shareSags } from './roadNetwork.js';
 import { ROAD_WIDTH, PATH_WIDTH, TUNNEL_H, classifyLine, splitAtEdges, splitSelf, clipLine, lerp } from './roadLines.js';
 import { decodeTile, keepTile, openTunnels, tunnelId } from './neighbours.js';
-import { addVertices, solveSeams, valuesAt, wideNetwork } from './seams.js';
+import { addVertices, solveSeams, valuesAt, wideNetwork, joinNetwork } from './seams.js';
 import { easeGrades } from './grades.js';
 import { planTunnels, Trenches } from './underpass.js';
 import { packSolid } from './solids.js';
@@ -292,10 +292,11 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   dropDeckPavements(bridgeLines, items);
   const crossed = crossingLevels(groundLines, bridgeLines, items.filter((r) => r.foot && !r.bridge && !r.passage && r.width >= PATH_WIDTH.pedestrian));
   const inland = ([e, n]) => Math.min(e - bounds.minE, bounds.maxE - e, n - bounds.minN, bounds.maxN - n);
-  const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines }, isPassage);
+  const network = await wideNetwork({ z, x, y, tileUrl, project }, { ground: groundLines, tunnels, bridges: bridgeLines });
   const wideAt = (await wideHeights(z, x, y, bounds)) ?? heightAt;
   // Streets on steep slopes get a course of their own. Bridges end on it, not on the river bank below it, and tunnels too.
   const eased = easeGrades([...network.ground, ...network.bridges, ...network.far], wideAt, { inland, bounds });
+  joinNetwork(network, isPassage);
   const seams = heights ? await solveSeams({ z, x, y, tile, tileUrl, project, streetAt: eased?.near }, bridgeLines) : { landings: [], raises: [], dips: [] };
   const [landingUp, raisedTo] = [valuesAt(seams.landings), valuesAt(seams.raises)];
   // Twice: some bridges cross a street that is built up to reach another one.
@@ -336,6 +337,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   for (const [k, v] of dips) {
     if (v[0] > (plan.sag.get(k)?.[0] ?? 0)) plan.sag.set(k, v);
   }
+  shareSags(groundLines, plan.sag, { level: network.level, reachable: (p, d) => inland(p) > d });
   for (const [at, h] of plan.portals) landingAt.set(at, h);
   for (const t of tunnels) {
     if (plan.tunnels.has(t)) items.push(Object.assign(t.item, { passage: false, level: -1, underpass: plan.tunnels.get(t) }));

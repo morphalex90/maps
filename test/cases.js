@@ -1,5 +1,5 @@
 // Places the tests look at. Drives are stretches of road [x1, z1, x2, z2] in meters from `at`
-// (x = east, z = south); `low` starts in a trench, `y` is the height the car must end at (± 1 m).
+// (x = east, z = south); `low` starts in a trench, `y` is the height the car must end at (± 1 m), `jolt` a stricter limit than usual.
 export const CASES = [
   { name: 'london', at: [51.5085, -0.116] },
   { name: 'nyc', at: [40.7075, -73.999] },
@@ -46,6 +46,17 @@ export const CASES = [
   { name: 'mainz', at: [49.999, 8.273] }, // a ditch in the elevation data along 50° N
   { name: 'duesseldorf', at: [51.225, 6.776] }, // a bridge that starts right on a tile edge
   { name: 'ulm', at: [48.398, 9.991] }, // a tram and a road on one bridge
+  { name: 'barcelona', at: [41.40741, 2.12218], drives: [
+    { line: [12.9, -16.7, -24, 20.7], jolt: 0.4 }, // Ronda de Dalt in its trench, close beside the street above
+  ] },
+  { name: 'aranda', at: [41.67624, -3.6937], drives: [
+    { line: [3, -7.5, -20, 0], jolt: 0.25 }, // one of several ramps that join the same straight stretch of an embankment
+  ] },
+  { name: 'oviedo', at: [43.3653, -5.84251], drives: [
+    { line: [-56, 8.4, -20, -0.5], y: 208.6 }, // down a street through a low building, not over its roof
+  ] },
+  { name: 'valencia', at: [39.466, -0.374] }, // an archway across a tile edge
+  { name: 'tenerife', at: [28.064, -16.711] }, // two bridges that part right where they leave the ground
   { name: 'lyon', at: [45.764, 4.8357], drives: [
     { line: [-706, -1037, -608, -1026], low: true, y: 182.4 }, // Tunnel de la Croix-Rousse, far below the hill
     { line: [-192, -983, -80, -972], low: true, y: 183.6 }, // across a tile edge underground

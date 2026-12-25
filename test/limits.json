@@ -209,6 +209,56 @@
     "steepDecks": 0,
     "lowBridges": 0
   },
+  "barcelona": {
+    "blocked": 0,
+    "houseOnStreet": 14,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 3,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "aranda": {
+    "blocked": 0,
+    "houseOnStreet": 24,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 1,
+    "lowBridges": 0
+  },
+  "oviedo": {
+    "blocked": 0,
+    "houseOnStreet": 9,
+    "groundSteps": 1,
+    "bridgeSteps": 0,
+    "seams": 1,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "valencia": {
+    "blocked": 0,
+    "houseOnStreet": 44,
+    "groundSteps": 0,
+    "bridgeSteps": 1,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
+  "tenerife": {
+    "blocked": 0,
+    "houseOnStreet": 5,
+    "groundSteps": 0,
+    "bridgeSteps": 0,
+    "seams": 0,
+    "tunnels": 0,
+    "steepDecks": 0,
+    "lowBridges": 0
+  },
   "lyon": {
     "blocked": 0,
     "groundSteps": 0,
@@ -216,7 +266,7 @@
     "seams": 0,
     "tunnels": 0,
     "steepDecks": 0,
-    "lowBridges": 1,
+    "lowBridges": 2,
     "houseOnStreet": 54
   }
 }

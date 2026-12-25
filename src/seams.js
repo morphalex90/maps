@@ -211,9 +211,9 @@ export function addVertices(lines, points) {
  * raw (tile units), rail } cut at the tile's edges. Lines of the four tiles beside it are added in the
  * same units and share a vertex with the own line they continue.
  * Returns { ground, tunnels, bridges, far: streets and bridges of the tiles at its corners, level: vertex ids where bridges start, edge: ids on a tile edge, beside:
- * [{ pts, width }] = streets just across the edge }.
+ * [{ pts, width }] = streets just across the edge, also those through buildings }.
  */
-export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage) {
+export async function wideNetwork({ z, x, y, tileUrl, project }, own) {
   const net = { ground: [...own.ground], tunnels: [...own.tunnels], bridges: [...own.bridges], level: new Set(), edge: new Set(), beside: [] };
   const ends = []; // of own lines, on the tile's edge
   const E = 4096;
@@ -229,11 +229,13 @@ export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage)
   const tiles = await Promise.all(sides.map(([dx, dy]) => neighbourTile(tileUrl, z, x + dx, y + dy)));
   sides.forEach(([dx, dy], side) => {
     for (const { type, cls, layer, piece } of tileLines(tiles[side])) {
-      const street = !type.rail && !type.tunnel && !type.bridge && type.width >= 2.5;
+      const street = !type.rail && !type.bridge && (!type.tunnel || type.foot) && type.width >= 2.5; // tunnels for pedestrians are archways
       if (type.foot && !street) continue;
       const raw = piece.map((p) => ({ x: p.x + dx * E, y: p.y + dy * E }));
       const l = { raw, pts: raw.map((p) => project(tileToLonLat(x + p.x / E, y + p.y / E, z))), keys: raw.map((p) => p.x * 65536 + p.y), rail: type.rail, cls, width: type.width, open: [], edges: [] };
-      if (street && raw.some((p) => Math.max(-p.x, p.x - E, -p.y, p.y - E) < BESIDE)) net.beside.push({ pts: l.pts, width: type.width });
+      const close = raw.some((p) => Math.max(-p.x, p.x - E, -p.y, p.y - E) < BESIDE);
+      if (street && close) net.beside.push({ pts: l.pts, width: type.width });
+      if (type.tunnel && close) l.close = true;
       if (type.foot) continue;
       const last = raw.length - 1;
       if (type.bridge) {
@@ -278,6 +280,14 @@ export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage)
     const raw = piece.map((p) => ({ x: p.x + dx * E, y: p.y + dy * E }));
     return { pts: raw.map((p) => project(tileToLonLat(x + p.x / E, y + p.y / E, z))), keys: raw.map((p) => p.x * 65536 + p.y), cls, width: type.width, kind: type.bridge ? type.kind : undefined, open: [0, piece.length - 1].map((i) => onEdge(piece[i])) };
   }));
+  return net;
+}
+
+/**
+ * Joins the streets of a network (see wideNetwork) that meet between two vertices, and tells the passages among its tunnels. Not before
+ * their grades are eased: neighbouring tiles don't find quite the same junctions, but have to come to the same heights.
+ */
+export function joinNetwork(net, isPassage) {
   // Junctions matter where streets leave the ground's level: around tunnels and bridges.
   const around = new Set();
   const cells = ({ pts }, fn) => {
@@ -299,5 +309,5 @@ export async function wideNetwork({ z, x, y, tileUrl, project }, own, isPassage)
   for (const t of net.tunnels) t.passage = isPassage(t, net.ground);
   for (const t of net.tunnels) for (const o of t.halves ?? []) t.passage = o.passage = t.passage && o.passage;
   for (const t of net.tunnels) if (t.passage) for (const k of t.keys) net.level.add(k);
-  return net;
+  for (const t of net.tunnels) if (t.passage && t.close) net.beside.push({ pts: t.pts, width: t.width });
 }

@@ -303,7 +303,9 @@ export class World {
     let roof = street;
     this.#solidsAt(x, z, (s) => {
       if (!s.landable || s.top <= roof || s.top > currentY + STEP_UP) return;
-      if (s.top > currentY + BODY[0] && this.#passageAt(x, z, currentY, s) !== null) return; // the car is on the street below it
+      // Not while the car is on the street below it, nor while it's on one that leads down into it: on a slope a roof can be level with the street uphill.
+      const floor = this.#passageAt(x, z, currentY, s);
+      if (floor !== null && (s.top > currentY + BODY[0] || floor > currentY - BODY[0])) return;
       roof = s.top;
     });
     return roof;

@@ -109,7 +109,7 @@ async function runCase({ name, at, measure = true, drives = [] }, lines, fail) {
       const result = await page.waitForFunction(driveResult, null, { timeout: 30000 }).then((h) => h.jsonValue());
       await page.keyboard.up('KeyW');
       const text = `drive ${drive.line.join(',')}: ${result.far.toFixed(0)} of ${result.len.toFixed(0)} m, ends at ${result.y.toFixed(1)} m, jolt ${result.jolt.toFixed(2)} m`;
-      if (!result.passed || result.jolt > MAX_JOLT || (drive.y !== undefined && Math.abs(result.y - drive.y) > 1)) fail(text);
+      if (!result.passed || result.jolt > (drive.jolt ?? MAX_JOLT) || (drive.y !== undefined && Math.abs(result.y - drive.y) > 1)) fail(text);
       else lines.push(`  ${text}`);
     }
   } finally {

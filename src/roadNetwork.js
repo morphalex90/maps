@@ -69,22 +69,28 @@ const MIN_WIDTH = 3.2; // narrowest carriageway that still fits the car
 
 /**
  * Carriageway width of one road, from its class width. Halves of a dual carriageway don't overlap
- * each other, and old-town lanes fit between the walls beside them.
+ * each other, nor do a road in a trench and the street along its edge, and old-town lanes fit between the walls beside them.
  */
 export function fitWidth(road, roadIndex, wallIndex) {
   let { width } = road;
-  if (road.oneway) {
+  const beside = (counts, least) => {
     const gaps = [];
+    let n = 0;
     sample(road.pts, 15, (p, d) => {
       let gap = Infinity;
+      n++;
       roadIndex.near(p, DUAL_MAX, (s, across, along) => {
         const o = s.data;
-        if (o === road || !o.oneway || o.cls !== road.cls || along < 0 || along > s.len || across < 3) return;
-        if ((d[0] * s.dir[0] + d[1] * s.dir[1]) * Math.sign(o.oneway * road.oneway) < -0.8) gap = Math.min(gap, across);
+        if (o === road || along < 0 || along > s.len || across < 3) return;
+        if (counts(o, d[0] * s.dir[0] + d[1] * s.dir[1])) gap = Math.min(gap, across);
       });
       if (gap < DUAL_MAX) gaps.push(gap);
     });
-    if (gaps.length) width = Math.min(width, Math.max(5, quantile(gaps, 0.3) - 0.6));
+    if (gaps.length > n * least) width = Math.min(width, Math.max(5, quantile(gaps, 0.3) - 0.6));
+  };
+  if (road.oneway) beside((o, along) => o.oneway && o.cls === road.cls && along * Math.sign(o.oneway * road.oneway) < -0.8, 0);
+  if (!road.bridge && !road.passage && !road.underpass) {
+    beside((o, along) => !o.bridge && !o.passage && !o.underpass && !o.aisle && (o.layer < 0) !== (road.layer < 0) && Math.abs(along) > 0.95, 0.5);
   }
   if (!road.bridge && !road.passage) {
     const free = [];
@@ -238,6 +244,9 @@ const SINK_GRADE = 0.12; // grade at which roads come down to a deck they can't 
 const LOW = 3.6; // meters between a street and a deck below which the street has to dip
 const HEADROOM_MIN = 4.4; // meters it then gets
 const DIPS = [[0, 0.12], [0, 0.16], [0.8, 0.2], [1.3, 0.2], [1.8, 0.2]]; // [meters less than that, grade], tried in this order
+const LANE = 2.5; // meters by which streets have to overlap to share a lane
+const FORK = 45; // meters from a fork within which its streets may still overlap
+const FORK_LEDGE = 3; // meters: farther apart they are meant to lie above each other
 const STAIRS = 0.8; // steepest climb of footbridges over streets
 const STEEP = 0.115; // grade between the ends of a bridge from which the lower one is built up
 const LAYER_BLEND = 40;
@@ -290,8 +299,15 @@ export function joinLooseEnds(lines, endKeys = new Set(), snap = false) {
       });
       if (!hit) continue;
       const o = hit.s.data;
-      const at = o.pts.indexOf(hit.s.b);
-      if (at < 1 || o.pts[at - 1] !== hit.s.a) continue; // already split here
+      // Other lines may have been joined to the same stretch before.
+      const { a, dir } = hit.s;
+      const along = (q) => (q[0] - a[0]) * dir[0] + (q[1] - a[1]) * dir[1];
+      const from = o.pts.indexOf(a);
+      const to = o.pts.indexOf(hit.s.b);
+      if (from < 0 || to <= from) continue;
+      let at = from + 1;
+      while (at < to && along(o.pts[at]) < along(p)) at++;
+      if ([at - 1, at].some((j) => Math.hypot(o.pts[j][0] - p[0], o.pts[j][1] - p[1]) < 0.01)) continue;
       o.pts.splice(at, 0, p);
       o.keys.splice(at, 0, k);
       for (const q of o.edges) if (q.i >= at) q.i++;
@@ -388,7 +404,7 @@ function fillSags(edges) {
         moved = Math.max(moved, to - deck[i]);
         deck[i] = to;
       };
-      for (const [i, v] of [[0, a], [last, b]]) if (v.top !== undefined && v.dist !== 0) raise(i, v.top + lift);
+      for (const [i, v] of [[0, a], [last, b]]) if (v.top !== undefined && (v.dist !== 0 || v.edges.length > 1)) raise(i, v.top + lift);
       for (let i = 1; i <= last; i++) raise(i, deck[i - 1] - (s[i] - s[i - 1]) * e.grade);
       for (let i = last - 1; i >= 0; i--) raise(i, deck[i + 1] - (s[i + 1] - s[i]) * e.grade);
       for (const [i, v] of [[0, a], [last, b]]) v.top = Math.max(v.top ?? -Infinity, deck[i] - lift);
@@ -704,7 +720,7 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
   const leastDip = DIPS[DIPS.length - 1];
   const deck0 = (seg) => seg.data.pts[0];
   const deckN = (seg) => seg.data.pts[seg.data.pts.length - 1];
-  const dips = []; // [vertex id, depth]
+  const dips = []; // [vertex id, dip, line]
   const rails = new LineIndex();
   for (const l of lines) if (l.rail) rails.add(l.pts, null);
   const streets = lines.filter((l) => !l.rail);
@@ -725,13 +741,13 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
           const street = surface(...at.p) + (offsetOf?.(l)?.(...at.p) ?? 0);
           const gap = deck.deckAt(...at.p) - deck.lift - street - up;
           const d = sag > 0.3 ? sag : gap < LOW && gap > -1 ? HEADROOM_MIN - gap : 0; // deeper than that the deck itself is misplaced
-          if (d > 0.3 && d > (best?.d ?? 0) && reachable(at.p, sag > 0.3 ? d / SINK_GRADE : (d - leastDip[0]) / leastDip[1])) best = { ...at, d, required: sag > 0.3 };
+          if (d > 0.3 && d > (best?.d ?? 0) && reachable(at.p, sag > 0.3 ? d / SINK_GRADE : (d - leastDip[0]) / leastDip[1])) best = { ...at, d, dir: [(b[0] - a[0]) / len, (b[1] - a[1]) / len], required: sag > 0.3 };
         });
       }
       if (!best) continue;
       const near = best.u * len < 0.5 ? i - 1 : (1 - best.u) * len < 0.5 ? i : null;
       const k = near === null ? `cut ${best.p}` : l.keys[near];
-      dips.push([k, best]);
+      dips.push([k, best, l]);
       if (near !== null) continue;
       l.pts.splice(i, 0, best.p);
       l.keys.splice(i, 0, k);
@@ -740,9 +756,12 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
   }
   if (!dips.length) return new Map();
   const links = linksOf(streets);
+  const courses = new LineIndex();
+  for (const l of streets) courses.add(l.pts, l);
   const out = new Map();
-  for (const [k, { p, d, required }] of dips) {
+  for (const [k, { p, d, dir, required }, l] of dips) {
     let dip = null;
+    if (!required && besideLevel(p, dir, l)) continue;
     if (required) dip = spreadAlong(new Map([[k, d]]), links, SINK_GRADE);
     // Steeper and less deep where there is no room.
     else for (const [less, grade] of DIPS) {
@@ -757,6 +776,19 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
     for (const [v, x] of dip) if (x[0] > (out.get(v)?.[0] ?? 0)) out.set(v, x);
   }
   return out;
+
+  /** Does another street overlap line l lengthwise at p, without passing below a bridge there itself? It would hang over the dip. */
+  function besideLevel(p, dir, l) {
+    let found = false;
+    courses.near(p, 14, ({ data: o, dir: d, len }, across, along) => {
+      if (found || o === l || along < 0 || along > len || across > ((l.width ?? 6) + (o.width ?? 6)) / 2 - LANE) return;
+      if (Math.abs(dir[0] * d[1] - dir[1] * d[0]) > 0.2) return;
+      let passes = false;
+      decks.near(p, 20, (deck) => (passes ||= o.pts.some((q, i) => i && meet(o.pts[i - 1], q, deck))));
+      found = !passes;
+    });
+    return found;
+  }
 
   /** Does a dip reach something that has to stay level: a bridge's end, or a railway on the ground? */
   function inTheWay(dip, grade) {
@@ -775,6 +807,57 @@ export function sinkCrossings(bridgeLines, lines, { heightAt, raises, level, rea
       }
     }
     return false;
+  }
+}
+
+/**
+ * Beside a fork the two streets overlap for a while. Where one of them runs down from there (see planTunnels, sinkCrossings) the
+ * other one has to come along until they part, or there'd be a ledge between them. Adds to sag = Map vertex id -> [meters below
+ * ground, grade], and vertices to lines: [{ pts, keys, rail, width }] on the ground. level, reachable: see sinkCrossings.
+ */
+export function shareSags(lines, sag, { level, reachable }) {
+  const sunk = new LineIndex();
+  const streets = lines.filter((l) => !l.rail);
+  for (const l of streets) {
+    const at = slopeAlong(l, sag);
+    if (at) sunk.add(l.pts, { l, at });
+  }
+  if (!sunk.cells.size) return;
+  const forks = new Map(); // the same vertex on two streets
+  for (const l of streets) for (const k of l.keys) (forks.get(k) ?? forks.set(k, new Set()).get(k)).add(l);
+  const found = []; // [vertex id, meters]
+  for (const l of streets) {
+    const near = l.keys.flatMap((k, i) => (forks.get(k).size > 1 ? [{ p: l.pts[i], with: forks.get(k) }] : []));
+    if (!near.length) continue;
+    const own = slopeAlong(l, sag);
+    for (let i = l.pts.length - 1; i > 0; i--) {
+      const [a, b] = [l.pts[i - 1], l.pts[i]];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+      for (let s = Math.floor((len - 1) / 4) * 4; s > 0; s -= 4) {
+        const p = [a[0] + dir[0] * s, a[1] + dir[1] * s];
+        let most = 0;
+        sunk.near(p, 14, ({ a: c, dir: d, len: size, data: o }, across, along) => {
+          if (o.l === l || along < 0 || along > size || across > ((l.width ?? 6) + (o.l.width ?? 6)) / 2 - LANE) return;
+          if (Math.abs(dir[0] * d[1] - dir[1] * d[0]) > 0.5) return;
+          if (!near.some((v) => v.with.has(o.l) && Math.hypot(v.p[0] - p[0], v.p[1] - p[1]) < FORK)) return;
+          most = Math.max(most, o.at(c[0] + d[0] * along, c[1] + d[1] * along) - across * SINK_GRADE);
+        });
+        const more = most - (own?.(...p) ?? 0);
+        if (more < 0.3 || more > FORK_LEDGE || !reachable(p, most / SINK_GRADE)) continue;
+        const k = `fork ${p}`;
+        l.pts.splice(i, 0, p);
+        l.keys.splice(i, 0, k);
+        found.push([k, most]);
+      }
+    }
+  }
+  if (!found.length) return;
+  const links = linksOf(streets);
+  for (const [k, d] of found) {
+    const by = spreadAlong(new Map([[k, d]]), links, SINK_GRADE);
+    if ([...by.keys()].some((v) => level.has(v))) continue;
+    for (const [v, x] of by) if (x[0] > (sag.get(v)?.[0] ?? 0)) sag.set(v, x);
   }
 }
 
