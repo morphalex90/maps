@@ -18,6 +18,7 @@ import { addVertices, solveSeams, valuesAt, wideNetwork, joinNetwork } from './s
 import { easeGrades } from './grades.js';
 import { planTunnels, Trenches } from './underpass.js';
 import { packSolid } from './solids.js';
+import { addGuardRails } from './guardRails.js';
 
 const NO_SPAWN = new Set(['service', 'track', 'raceway']);
 const LABEL_SPACING = 150;
@@ -1051,8 +1052,24 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
   let parked = placeParkingLots(aisles, occ, markings, markY, addCar, MAX_PARKED);
   parked += placeKerbParking(carRoads, occ, roads, markings, COLORS.road, addCar, MAX_PARKED - parked, heightAt);
 
+  // Guard rails: open at junctions, not beside trenches (they have parapets).
+  const inTheWay = new LineIndex();
+  const guarded = [];
+  for (const r of items) {
+    if (r.bridge || r.underpass) continue;
+    inTheWay.add(r.pts, r, r.width / 2 + 4);
+    if (r.road && !r.passage) guarded.push(r);
+  }
+  for (const l of network.beside) inTheWay.add(l.pts, l, l.width / 2 + 4);
+  const railPosts = addGuardRails(roofs, guarded, {
+    lines: inTheWay, occ, heightAt,
+    blocked: (p, y, r) => r.sagAt?.(p[0], p[1]) > 0.1 || (!trenches.empty && trenches.isOpen(p, y - 0.1)),
+    addWall: (a, b, bottom, top) => collision.push(a[0], -a[1], b[0], -b[1], bottom, top),
+  });
+
   placeLamps(carRoads, occ, addProp, MAX_LAMPS);
   placeAvenueTrees(carRoads, occ, addProp, MAX_TREES / 3);
+  for (const p of railPosts) occ.addPoint(p, 0.3);
   let trees = props.tree ? props.tree.length / PROP_STRIDE : 0;
   for (const { poly, kind } of treeAreas) trees += placeAreaTrees(poly, kind, occ, addProp, Math.max(0, MAX_TREES - trees));
   for (const type of ['tree', 'conifer']) {
