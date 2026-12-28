@@ -3,6 +3,7 @@
 // Local frame: origin on the ground, +X along the road, +Z away from the road, +Y up.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { textRects } from './trafficSigns.js';
 
 const box = (w, h, d, x, y, z) => new THREE.BoxGeometry(w, h, d).translate(x, y, z);
 const cyl = (rTop, rBottom, h, x, y, z, seg = 8) => new THREE.CylinderGeometry(rTop, rBottom, h, seg).translate(x, y, z);
@@ -25,7 +26,55 @@ function model(parts) {
 
 const POLE = '#4a4e54';
 
+// Traffic signs face drivers going along +X. Their faces are drawn as seen by them: u to the right, v up.
+const SIGN_Y = 2.45;
+const [RED, BLUE, WHITE] = ['#c1121f', '#1f4fa3', '#f4f4f0'];
+/** A flat shape on layer k of a sign's face. */
+const face = (geo, k, y = SIGN_Y) => geo.translate(0, 0, 0.05 + k * 0.012).rotateY(-Math.PI / 2).translate(0, y, 0);
+const disc = (r, n = 24, start = 0) => new THREE.CircleGeometry(r, n, start);
+const poly = (pts) => new THREE.ShapeGeometry(new THREE.Shape(pts.map(([u, v]) => new THREE.Vector2(u, v))));
+const rect = (u0, v0, u1, v1) => poly([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+/** Pole, grey back of the outline and the coloured layers [geometry, colour] on top of each other. */
+const trafficSign = (outline, layers) =>
+  model([
+    [cyl(0.035, 0.035, SIGN_Y + 1.1, 0, (SIGN_Y - 0.9) / 2, 0, 6), '#8a8d90'], // sunk into slopes
+    [outline().rotateY(Math.PI / 2).translate(0.045, SIGN_Y, 0), '#8a8d90'],
+    ...layers.map(([geo, colour], k) => [face(geo, k), colour]),
+  ]);
+const pedestrian = () => [
+  disc(0.045, 10).translate(0.01, 0.13, 0),
+  poly([[-0.03, -0.04], [0.03, -0.04], [0.04, 0.08], [-0.03, 0.08]]),
+  poly([[-0.03, -0.03], [0.01, -0.03], [-0.07, -0.2], [-0.11, -0.2]]),
+  poly([[-0.01, -0.03], [0.03, -0.03], [0.1, -0.2], [0.06, -0.2]]),
+  poly([[0.03, 0.07], [0.12, -0.01], [0.1, -0.03], [0.03, 0.03]]),
+];
+
 const MODELS = {
+  stopSign: () => {
+    const octagon = (r) => disc(r, 8, Math.PI / 8);
+    const text = textRects('STOP', 0.62, 0.27).map((q) => rect(...q));
+    return trafficSign(() => octagon(0.45), [[octagon(0.45), WHITE], [octagon(0.42), RED], [mergeGeometries(text), WHITE]]);
+  },
+  yieldSign: () => {
+    const triangle = (r) => disc(r, 3, Math.PI / 6);
+    return trafficSign(() => triangle(0.55), [[triangle(0.55), RED], [triangle(0.34), WHITE]]);
+  },
+  noEntrySign: () => trafficSign(() => disc(0.38), [[disc(0.38), WHITE], [disc(0.36), RED], [rect(-0.26, -0.06, 0.26, 0.06), WHITE]]),
+  oneWaySign: () =>
+    trafficSign(() => rect(-0.33, -0.33, 0.33, 0.33), [
+      [rect(-0.33, -0.33, 0.33, 0.33), WHITE],
+      [rect(-0.31, -0.31, 0.31, 0.31), BLUE],
+      [poly([[-0.06, -0.24], [0.06, -0.24], [0.06, 0.04], [0.17, 0.04], [0, 0.25], [-0.17, 0.04], [-0.06, 0.04]]), WHITE],
+    ]),
+  crossingSign: () =>
+    trafficSign(() => rect(-0.35, -0.35, 0.35, 0.35), [
+      [rect(-0.35, -0.35, 0.35, 0.35), WHITE],
+      [rect(-0.33, -0.33, 0.33, 0.33), BLUE],
+      [poly([[-0.3, -0.24], [0.3, -0.24], [0, 0.28]]), WHITE],
+      [mergeGeometries(pedestrian()).translate(0, -0.03, 0), '#16181a'],
+    ]),
+  crossingSignUS: () =>
+    trafficSign(() => disc(0.5, 4), [[disc(0.5, 4), '#16181a'], [disc(0.47, 4), '#f2c230'], [mergeGeometries(pedestrian()).scale(1.3, 1.3, 1), '#16181a']]),
   lamp: () =>
     model([
       [cyl(0.07, 0.1, 7, 0, 3.5, 0), POLE],

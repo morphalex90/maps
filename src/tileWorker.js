@@ -19,6 +19,7 @@ import { easeGrades } from './grades.js';
 import { planTunnels, Trenches } from './underpass.js';
 import { packSolid } from './solids.js';
 import { addGuardRails } from './guardRails.js';
+import { addTrafficSigns, findRoundabouts, drivesLeft, isNorthAmerica } from './trafficSigns.js';
 
 const NO_SPAWN = new Set(['service', 'track', 'raceway']);
 const LABEL_SPACING = 150;
@@ -258,7 +259,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     }
   };
   each('transportation', (f, E, toLocal) => {
-    const { class: cls, subclass, brunnel, oneway, layer: lyr } = f.properties;
+    const { class: cls, subclass, brunnel, oneway, ramp, layer: lyr } = f.properties;
     if (f.type === 3) {
       if (lyr < 0 || brunnel === 'tunnel') return;
       if ((cls === 'path' && (subclass === 'pedestrian' || subclass === 'platform' || subclass === 'footway')) || cls === 'pier') addArea(f, E, toLocal, 'plaza');
@@ -269,7 +270,7 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
     const { width, rail, foot, bridge, aisle, kind } = type;
     const lift = rail ? (subclass === 'tram' ? LIFT.road : LIFT.foot) : foot ? LIFT.foot : LIFT.road;
     const common = {
-      cls, subclass, width, lift, rail, bridge, aisle, foot, layer: lyr, oneway: oneway ?? 0,
+      cls, subclass, width, lift, rail, bridge, aisle, foot, layer: lyr, oneway: oneway ?? 0, ramp: !!ramp,
       level: bridge ? Math.max(1, lyr ?? 1) : 0, minorAccess: cls === 'service' || cls === 'track',
     };
     for (const raw of f.loadGeometry()) {
@@ -363,6 +364,8 @@ async function buildTile({ z, x, y, buffer, origin, tileUrl }) {
   for (const r of carItems) r.nudge = isStreet(r) && !r.aisle;
   const streetsFirst = carItems.filter((r) => r.nudge).sort((a, b) => b.width - a.width);
   avoidWalls(streetsFirst, items.filter((r) => isStreet(r) && !r.nudge), walled, (p) => stays.has(`${p}`) || inland(p) < 12);
+  const roundabouts = findRoundabouts(carItems.filter((r) => isStreet(r) && !r.minorAccess && !r.aisle), drivesLeft(origin));
+  for (const [r, way] of roundabouts) r.oneway = way;
   const roadIndex = new LineIndex();
   for (const r of carItems) roadIndex.add(r.pts, r);
 
@@ -990,16 +993,19 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
 
   // --- Street detail ---------------------------------------------------------------------------
   // Traffic lights where two major streets cross: on the corner opposite the street-name sign.
+  const lit = [];
   for (const s of signs) {
     if (s.wA < 8 || s.wB < 8) continue;
     const q = [2 * s.e - s.pe, 2 * s.n - s.pn];
     const beside = [1.2, -1.2].map((d) => [s.pe + s.dA[0] * d, s.pn + s.dA[1] * d]).find(standsFree);
+    if (beside || standsFree(q)) lit.push([s.e, s.n]);
     if (standsFree(q)) addProp('trafficLight', q, Math.atan2(s.dA[1], s.dA[0]));
     if (beside) addProp('trafficLight', beside, Math.atan2(s.dB[1], s.dB[0]));
   }
 
   // Zebra crossings where footways cross car roads.
   const crossings = [];
+  const zebras = [];
   // A footway carrying on from the end of a street doesn't cross it.
   const roadEnds = ({ foot, info }) => {
     const { pts } = info.road;
@@ -1017,6 +1023,7 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       if (roadEnds(road)) continue;
       if (crossings.some((c) => Math.hypot(c[0] - road.foot[0], c[1] - road.foot[1]) < 10)) continue;
       crossings.push(road.foot);
+      zebras.push({ p: road.foot, dir: road.dir, width: road.info.width });
       occ.addPoint(road.foot, road.info.width / 2 + 1.5); // keeps parking bays off the crossing
       const ry = road.info.road.yAt;
       addZebra(markings, road.foot, road.dir, road.info.width, (e, n) => ry(e, n) + 0.03);
@@ -1033,6 +1040,21 @@ const tiles = region.slate ? PALETTES.slateRoof : PALETTES.pitchedRoof;
       addBox([arr[o], -arr[o + 2]], arr[o + 3], box[0], box[1]);
     }
   }
+  // Traffic signs with their lines, before parked cars and lamps take the kerb.
+  const streets = carItems.filter((r) => isStreet(r) && r.road && !r.minorAccess && !r.aisle);
+  const streetIndex = new LineIndex();
+  for (const r of streets) streetIndex.add(r.pts, r);
+  addTrafficSigns(markings, streets, {
+    index: streetIndex, rings: roundabouts, lit, zebras, left: drivesLeft(origin), america: isNorthAmerica(origin),
+    usable: (p, r) => !(r.sagAt?.(p[0], p[1]) > 0.1) && (trenches.empty || !trenches.isOpen(p, r.yAt(p[0], p[1]) - 0.1)) && !onOtherRoad(p, r, streetIndex, 0),
+    addSign: (type, q, d, r) => {
+      if (!standsFree(q) || occ.nearPoint(q, 0.6)) return false;
+      const ground = heightAt(q[0], q[1]);
+      addProp(type, q, Math.atan2(d[1], d[0]), 1, 1, r.yAt ? Math.max(ground, r.yAt(q[0], q[1]) - r.lift) : ground);
+      occ.addPoint(q, 0.05);
+      return true;
+    },
+  });
   // Parking: car-park stalls along parking aisles, then kerbside bays on residential streets.
   // Parked cars sit on the street slope: height, pitch and roll from the ground under the wheels.
   // yAt: surface height incl. lift (kerb bays: the street's profile; car parks: the terrain).

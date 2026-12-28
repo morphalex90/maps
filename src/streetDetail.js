@@ -160,7 +160,7 @@ function flatPoly(m, pts, yAt, color) {
 }
 
 /** Shape given in road-local (u along, v left) coords, placed at p facing d. */
-function shape(m, p, d, uv, yAt, color) {
+export function shape(m, p, d, uv, yAt, color) {
   const pts = uv.map(([u, v]) => [p[0] + d[0] * u - d[1] * v, p[1] + d[1] * u + d[0] * v]);
   flatPoly(m, pts, yAt, color);
 }

@@ -52,6 +52,8 @@ PNG, one 256×256 heightmap per map tile). Roads, areas, buildings, signs and th
   streets, since the tiles have no street-parking data) and placement of lamps, trees and furniture away from roads
 - `src/guardRails.js` – guard rails along motorways and trunk roads outside towns, open at junctions (generated: the
   tiles have no barriers); the car hits them
+- `src/trafficSigns.js` – stop, yield, no-entry, one-way and pedestrian-crossing signs with their lines, on the side of the road
+  people drive on (inferred from road classes and one-way streets: the tiles have no signs or speed limits)
 - `src/props.js` – low-poly props (lamps, trees, parked cars, bus/tram stops, metro signs, bins, bollards, traffic lights…),
   one `InstancedMesh` per type per tile
 - `src/gamepad.js` – controller input merged with keyboard / touch, vibration
