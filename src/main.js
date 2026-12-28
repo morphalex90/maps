@@ -70,10 +70,10 @@ initTouch($('touch'), input);
 
 async function start() {
   deleteLegacyCaches();
-  // Location via URL: ?lat=44.4938&lon=11.3426  (default: Bologna, Piazza Maggiore)
+  // Location via URL: ?lat=44.5054&lon=11.3433  (default: Bologna Centrale station)
   const q = new URLSearchParams(location.search);
-  const lat = parseFloat(q.get('lat') ?? '44.4938');
-  const lon = parseFloat(q.get('lon') ?? '11.3426');
+  const lat = parseFloat(q.get('lat') ?? '44.5054');
+  const lon = parseFloat(q.get('lon') ?? '11.3433');
   const status = (msg) => ($('loading').textContent = msg);
   initSearch($('search'), { lat, lon });
 
